@@ -156,6 +156,40 @@ blueboxctl reconcile                        # report anything this tool left in 
 
 Outputs land in `out/RUN/task-N/` unless you pass `--out DIR`. Only you can read them. A folder named `.bluebox-partial-*` is left from a command that was killed, and can be deleted. The text report says whether the compute **may still be active**, and ends with the next command to run, if there is one. Add `--json` to any command for one JSON document on standard output instead; see [JSON output](#json-output).
 
+### Where your files go
+
+Output files travel through your private Cloud Storage bucket:
+
+1. Your script writes to `BLUEBOX_OUTPUT_DIR`. In the cloud, that folder is in the task's memory.
+2. When the script ends, the runner, the trusted code around it, copies the files to the bucket, under `runs/RUN/`. The script itself cannot reach the bucket.
+3. `blueboxctl` downloads them to your computer and checks the hash of every file.
+4. They land in `out/RUN/task-N/`, or below your `--out DIR`.
+
+When the copy in the cloud is deleted:
+
+| Situation | What happens to the files in the bucket |
+| --- | --- |
+| The download is verified | Deleted at once, together with the job. Then both are confirmed gone |
+| The download cannot be verified (`held`) | Kept, so that you can run `blueboxctl fetch RUN` again |
+| You used `--detach`, or your computer was asleep or off | They wait until you run `blueboxctl fetch RUN` |
+| Nobody comes back for them | The bucket deletes them after 2 days. Google gives no exact time; it can take a day or more longer |
+
+> **Fetch within 2 days.** After that, the results may be gone, and the work has to be run again.
+
+For example, to collect a run later:
+
+```bash
+blueboxctl run task.py --tasks 4 --detach --out results   # prints the RUN name and returns
+blueboxctl status RUN                                     # has it ended?
+blueboxctl fetch RUN                                      # download, check, then clean up the cloud
+```
+
+The folder is chosen when the run starts; `fetch` puts the files there.
+
+**What stays in the cloud:** whatever your script prints goes to Cloud Logging, and remains there until the project's log retention ends. Cleanup does not remove it.
+
+The 2-day rule is part of the [one-time setup](#one-time-owner-setup). A bucket that was made in another way may not have it.
+
 ### Time limits and the estimate
 
 - `--timeout` is the **script's** limit. The runner stops the script there. The **provider** stops the whole task 30 seconds later, even if your laptop is off. Retries are always 0.
