@@ -1,0 +1,417 @@
+"""Configuration, policy and request validation. Nothing here talks to a network."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import tomllib
+from dataclasses import asdict, dataclass, fields
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from .errors import InvalidInput, PolicyRefused
+
+# Fixed limits. A policy file can raise a default, but never above these.
+HARD_MAX_CPU = 4
+HARD_MAX_TASKS = 32  # the default policy stops at 4; more needs an explicit configuration
+HARD_MAX_TIMEOUT_S = 3600
+HARD_MAX_MEMORY_MIB = 16 * 1024
+# Limits on estimates, not on a bill. The daily one counts one ledger only.
+HARD_MAX_RUN_USD = Decimal(5)
+HARD_MAX_DAY_USD = Decimal(20)
+
+MIB = 1024 * 1024
+RUNNER_MARGIN_S = 30  # the provider limit is this much above the script limit
+SHUTDOWN_S = 10  # SIGTERM to SIGKILL, documented and billed
+# It was 60 s until the first live runs saw 18.5 to 89.7 s from execution creation to task
+# start; the first 50 study jobs saw 11 to 97 s. Runs report their own start-up apart.
+STARTUP_ALLOWANCE_S = 120
+STARTUP_NOTE = (
+    "a conservative planning assumption informed by measurements, "
+    "not an observed maximum or a proven billing duration"
+)
+START_WINDOW_S = 900  # the runner refuses to start the script after this
+
+# The script runs in a sandbox container whose only folders are two in-memory volumes.
+# They share the task's memory, so a request must leave room for the script itself.
+ISOLATION = "sandbox-template-1"
+VOLUME_SLACK_MIB = 16
+SCRIPT_MEMORY_MIB = 256
+
+# vCPU -> (min MiB, max MiB), from the Cloud Run jobs CPU page, 2026-12-16.
+CPU_MEMORY = {1: (512, 4096), 2: (512, 8192), 4: (2048, 16384)}
+
+_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+_REGION = re.compile(r"[a-z]+-[a-z]+[0-9]+")
+_BUCKET = re.compile(r"[a-z0-9][a-z0-9_-]{1,61}[a-z0-9]")
+_IDENTITY = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]+\.iam\.gserviceaccount\.com")
+_IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
+_FILENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
+_KEY = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_DURATION = re.compile(r"([0-9]{1,9})(s|m|h)")
+_MEMORY = re.compile(r"([0-9]{1,9})(Mi|Gi)")
+
+
+@dataclass(frozen=True)
+class Policy:
+    max_cpu: int = 2
+    max_memory_gib: int = 8
+    max_tasks: int = 4
+    max_active_runs: int = 2
+    max_timeout_minutes: int = 60
+    max_input_mib: int = 10
+    max_output_mib: int = 50  # per task
+    # Totals over the tasks of one run. The defaults are exactly what the limits above
+    # allow together (4 tasks), so they only matter once a configuration raises something.
+    max_total_vcpu: int = 8
+    max_total_memory_gib: int = 32
+    max_total_task_seconds: int = 4 * (HARD_MAX_TIMEOUT_S + RUNNER_MARGIN_S)
+    max_total_output_mib: int = 200
+    max_estimated_cost_per_run_usd: Decimal = Decimal("0.50")
+    max_estimated_cost_per_day_usd: Decimal = Decimal("2.00")
+    price_max_age_days: int = 30
+
+
+_POLICY_CEILING: dict[str, int | Decimal] = {
+    "max_cpu": HARD_MAX_CPU,
+    "max_memory_gib": HARD_MAX_MEMORY_MIB // 1024,
+    "max_tasks": HARD_MAX_TASKS,
+    "max_active_runs": 10,
+    "max_timeout_minutes": HARD_MAX_TIMEOUT_S // 60,
+    "max_input_mib": 100,
+    "max_output_mib": 200,
+    "max_total_vcpu": 32,
+    "max_total_memory_gib": 64,
+    "max_total_task_seconds": 20_000,
+    "max_total_output_mib": 800,
+    "price_max_age_days": 30,
+    "max_estimated_cost_per_run_usd": HARD_MAX_RUN_USD,
+    "max_estimated_cost_per_day_usd": HARD_MAX_DAY_USD,
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    project: str
+    region: str
+    bucket: str
+    worker_identity: str
+    image: str
+    submitter_identity: str | None = None
+    policy: Policy = Policy()
+    simulated: bool = False  # never read from a file; see simulator/__init__.py
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def parse_usd(text: Any, name: str) -> Decimal:
+    """A finite amount above zero. Rejects nan, infinity, signs and exponents."""
+    if isinstance(text, bool) or not isinstance(text, str | int | float):
+        raise InvalidInput("invalid_amount", f"{name} must be an amount in US dollars")
+    raw = str(text)
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", raw):
+        raise InvalidInput("invalid_amount", f"{name} must be a plain positive amount, got {raw!r}")
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:  # pragma: no cover - the pattern above prevents it
+        raise InvalidInput("invalid_amount", f"{name} is not a number") from None
+    if value <= 0:
+        raise InvalidInput("invalid_amount", f"{name} must be above zero")
+    return value
+
+
+def _policy(raw: Any) -> Policy:
+    if not isinstance(raw, dict):
+        raise InvalidInput("config_invalid", "[policy] must be a table")
+    known = {f.name for f in fields(Policy)}
+    if unknown := sorted(set(raw) - known):
+        raise InvalidInput("config_unknown_key", f"unknown policy key: {', '.join(unknown)}")
+    values: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key.endswith("_usd"):
+            value = parse_usd(value, key)
+        elif not _is_int(value) or value < 1:
+            raise InvalidInput("config_invalid", f"{key} must be a whole number of 1 or more")
+        if value > _POLICY_CEILING[key]:
+            raise InvalidInput(
+                "config_above_fixed_limit", f"{key} cannot be above {_POLICY_CEILING[key]}"
+            )
+        values[key] = value
+    policy = Policy(**values)
+    if policy.max_tasks > Policy.max_tasks and policy.max_active_runs != 1:
+        raise InvalidInput(
+            "config_invalid",
+            f"max_tasks above {Policy.max_tasks} needs max_active_runs = 1",
+        )
+    if policy.max_tasks * policy.max_active_runs > HARD_MAX_TASKS:
+        raise InvalidInput(
+            "config_above_fixed_limit",
+            f"max_tasks x max_active_runs cannot be above {HARD_MAX_TASKS} active tasks",
+        )
+    return policy
+
+
+def parse_config(raw: dict[str, Any]) -> Config:
+    required = {"project", "region", "bucket", "worker_identity", "image"}
+    known = required | {"schema_version", "submitter_identity", "policy"}
+    if unknown := sorted(set(raw) - known):
+        raise InvalidInput("config_unknown_key", f"unknown config key: {', '.join(unknown)}")
+    if not _is_int(raw.get("schema_version")) or raw["schema_version"] != 1:
+        raise InvalidInput("config_invalid", "schema_version must be 1")
+    if missing := sorted(required - set(raw)):
+        raise InvalidInput("config_missing_key", f"missing config key: {', '.join(missing)}")
+    patterns = {
+        "project": _PROJECT,
+        "region": _REGION,
+        "bucket": _BUCKET,
+        "worker_identity": _IDENTITY,
+        "submitter_identity": _IDENTITY,
+        "image": _IMAGE,
+    }
+    for key, pattern in patterns.items():
+        if key not in raw:
+            continue
+        if not isinstance(raw[key], str) or not pattern.fullmatch(raw[key]):
+            hint = " (pin it by digest: name:tag@sha256:...)" if key == "image" else ""
+            raise InvalidInput("config_invalid", f"{key} is not valid{hint}")
+    return Config(
+        **{key: raw[key] for key in patterns if key in raw}, policy=_policy(raw.get("policy", {}))
+    )
+
+
+def load_config(path: Path) -> Config:
+    try:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except FileNotFoundError:
+        raise InvalidInput("config_not_found", f"no configuration at {path}") from None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise InvalidInput("config_invalid", f"{path} is not valid TOML: {error}") from None
+    except OSError as error:
+        raise InvalidInput(
+            "config_invalid", f"{path} cannot be read ({type(error).__name__})"
+        ) from None
+    return parse_config(raw)
+
+
+def parse_duration(text: str) -> int:
+    match = _DURATION.fullmatch(text)
+    if not match:
+        raise InvalidInput(
+            "invalid_timeout", f"use a duration such as 90s or 10m, got {text[:40]!r}"
+        )
+    seconds = int(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]]
+    if seconds < 1:
+        raise InvalidInput("invalid_timeout", "the timeout must be above zero")
+    return seconds
+
+
+def parse_memory(text: str) -> int:
+    match = _MEMORY.fullmatch(text)
+    if not match:
+        raise InvalidInput("invalid_memory", f"use a size such as 512Mi or 2Gi, got {text[:40]!r}")
+    return int(match[1]) * (1024 if match[2] == "Gi" else 1)
+
+
+@dataclass(frozen=True)
+class LocalFile:
+    name: str
+    data: bytes
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+
+def read_local_file(path: Path, limit: int) -> LocalFile:
+    """Read one named, regular file. No folders, links or odd names."""
+    if path.is_symlink() or not path.is_file():
+        raise InvalidInput("invalid_file", f"{path} is not a regular file")
+    if not _FILENAME.fullmatch(path.name):
+        raise InvalidInput("invalid_file", f"{path.name!r} has characters that are not supported")
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise PolicyRefused("input_too_large", f"{path.name} is above the {limit} byte input limit")
+    return LocalFile(path.name, data)
+
+
+@dataclass(frozen=True)
+class Request:
+    """One validated request. Its hash identifies the work, not the attempt."""
+
+    script: LocalFile
+    inputs: tuple[LocalFile, ...]
+    cpu: int
+    memory_mib: int
+    tasks: int
+    timeout_s: int
+    max_output_bytes: int
+    key: str
+    cost_limit: Decimal
+    # Test-only: the runner stops enforcing its own limit, so the provider must.
+    provider_stop_test: bool = False
+
+    @property
+    def provider_timeout_s(self) -> int:
+        return self.timeout_s + RUNNER_MARGIN_S
+
+    @property
+    def input_volume_mib(self) -> int:
+        size = len(self.script.data) + sum(len(item.data) for item in self.inputs)
+        return -(-size // MIB) + VOLUME_SLACK_MIB
+
+    @property
+    def work_volume_mib(self) -> int:
+        """Slightly above the output limit: the runner reports it first, the volume caps it."""
+        return -(-self.max_output_bytes // MIB) + VOLUME_SLACK_MIB
+
+    def spec_hash(self, config: Config) -> str:
+        identity = {
+            "isolation": ISOLATION,
+            "project": config.project,
+            "region": config.region,
+            "bucket": config.bucket,
+            "image": config.image,
+            "worker_identity": config.worker_identity,
+            "script": [self.script.name, self.script.sha256],
+            "inputs": [[item.name, item.sha256] for item in self.inputs],
+            "cpu": self.cpu,
+            "memory_mib": self.memory_mib,
+            "tasks": self.tasks,
+            "timeout_s": self.timeout_s,
+            "max_output_bytes": self.max_output_bytes,
+            "provider_stop_test": self.provider_stop_test,
+        }
+        text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode()).hexdigest()
+
+
+def run_totals(request: Request) -> dict[str, int]:
+    """What all tasks of one run may use together. Every task runs at the same time."""
+    return {
+        "vcpu": request.tasks * request.cpu,
+        "memory_mib": request.tasks * request.memory_mib,
+        # The provider's limit per task, without the estimate's shutdown and start-up time.
+        "task_seconds": request.tasks * request.provider_timeout_s,
+        "output_bytes": request.tasks * request.max_output_bytes,
+    }
+
+
+def check_totals(policy: Policy, request: Request) -> None:
+    """Refuse a run whose tasks are each allowed but together are too large."""
+    totals = run_totals(request)
+    for key, value, limit, unit in (
+        ("max_total_vcpu", totals["vcpu"], policy.max_total_vcpu, "vCPU"),
+        (
+            "max_total_memory_gib",
+            totals["memory_mib"],
+            policy.max_total_memory_gib * 1024,
+            "MiB of memory",
+        ),
+        (
+            "max_total_task_seconds",
+            totals["task_seconds"],
+            policy.max_total_task_seconds,
+            "task-seconds",
+        ),
+        (
+            "max_total_output_mib",
+            totals["output_bytes"],
+            policy.max_total_output_mib * MIB,
+            "bytes of output",
+        ),
+    ):
+        if value > limit:
+            raise PolicyRefused(
+                "above_policy",
+                f"{request.tasks} tasks together need {value} {unit}, "
+                f"above the limit {limit} ({key})",
+            )
+
+
+def build_request(
+    config: Config,
+    script: Path | LocalFile,
+    *,
+    inputs: list[Path],
+    timeout: str,
+    cpu: int,
+    memory: str,
+    tasks: int,
+    key: str,
+    max_estimated_cost: str | None = None,
+    provider_stop_test: bool = False,
+) -> Request:
+    """Validate everything that can be checked before a price or a provider is needed."""
+    policy = config.policy
+    timeout_s = parse_duration(timeout)
+    memory_mib = parse_memory(memory)
+    if not _KEY.fullmatch(key):
+        raise InvalidInput("invalid_key", "the idempotency key has unsupported characters")
+    if cpu < 1 or tasks < 1:
+        raise InvalidInput("invalid_size", "cpu and tasks must be 1 or more")
+
+    cost_limit = policy.max_estimated_cost_per_run_usd
+    if max_estimated_cost is not None:
+        asked = parse_usd(max_estimated_cost, "--max-estimated-cost")
+        if asked > cost_limit:
+            raise PolicyRefused(
+                "cost_limit_loosened",
+                f"--max-estimated-cost ${asked} is above the policy limit ${cost_limit}",
+            )
+        cost_limit = asked
+
+    for name, value, limit in (
+        ("cpu", cpu, policy.max_cpu),
+        ("tasks", tasks, policy.max_tasks),
+        ("memory (MiB)", memory_mib, policy.max_memory_gib * 1024),
+        ("timeout (seconds)", timeout_s, policy.max_timeout_minutes * 60),
+    ):
+        if value > limit:
+            raise PolicyRefused("above_policy", f"{name} {value} is above the limit {limit}")
+    if cpu not in CPU_MEMORY:
+        raise InvalidInput("invalid_size", f"cpu must be one of {sorted(CPU_MEMORY)}")
+    low, high = CPU_MEMORY[cpu]
+    if not low <= memory_mib <= high:
+        raise InvalidInput(
+            "invalid_size", f"{cpu} vCPU needs between {low} and {high} MiB of memory"
+        )
+
+    limit = policy.max_input_mib * 1024 * 1024
+    script_file = script if isinstance(script, LocalFile) else read_local_file(script, limit)
+    input_files = tuple(read_local_file(path, limit) for path in inputs)
+    if len({item.name for item in input_files}) != len(input_files):
+        raise InvalidInput("duplicate_input", "two inputs have the same file name")
+    if len(script_file.data) + sum(len(item.data) for item in input_files) > limit:
+        raise PolicyRefused("input_too_large", f"inputs are above {policy.max_input_mib} MiB")
+
+    request = Request(
+        script=script_file,
+        inputs=input_files,
+        cpu=cpu,
+        memory_mib=memory_mib,
+        tasks=tasks,
+        timeout_s=timeout_s,
+        max_output_bytes=policy.max_output_mib * 1024 * 1024,
+        key=key,
+        cost_limit=cost_limit,
+        provider_stop_test=provider_stop_test,
+    )
+    check_totals(policy, request)
+    needed = request.input_volume_mib + request.work_volume_mib + SCRIPT_MEMORY_MIB
+    if needed > memory_mib:
+        raise InvalidInput(
+            "invalid_size",
+            f"inputs and outputs are held in memory; these limits need {needed} MiB or more",
+        )
+    return request
+
+
+def policy_version(policy: Policy) -> str:
+    text = json.dumps(asdict(policy), sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:12]

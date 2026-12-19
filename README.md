@@ -1,0 +1,283 @@
+# BlueBox
+
+Run one Python script on short-lived Google Cloud compute. See the estimate first, get the files back, and confirm that nothing is left running. The command is `blueboxctl`.
+
+> **Research preview.** Run only your own, trusted scripts. Read [SECURITY.md](SECURITY.md) first.
+
+Try it now, with no Google account, no configuration and no cost. You need [uv](https://docs.astral.sh/uv/) and a copy of this repository:
+
+```bash
+uv tool install --constraints constraints.txt '.[gcp]'
+blueboxctl run example:split --tasks 3 --timeout 1m --dry-run
+blueboxctl run example:split --tasks 3 --timeout 1m --simulate
+```
+
+## Three modes
+
+| Mode | What happens | Cost |
+| --- | --- | --- |
+| `run … --dry-run` (the same as `plan …`) | Checks the request and prints the estimate. Runs nothing | None |
+| `run … --simulate` | Plays a whole run on your computer, against a simulated cloud | None |
+| `run …` | **Live:** a real run in your Google Cloud project | Real money |
+
+The first two never contact Google or read a Google sign-in. More in [Offline modes](docs/offline-modes.md).
+
+## What it does
+
+1. Checks the request against fixed limits, and refuses before anything is created.
+2. Shows an upper **estimate**. It is not a maximum bill.
+3. Uploads the script and starts one Cloud Run job with a time limit that Google enforces and zero retries.
+4. Runs the script in a Cloud Run **sandbox** (Preview), with no internet, no credentials and no access to the bucket. If the sandbox does not work, the script does not run. There is no fallback to unsandboxed execution.
+5. Downloads the outputs and checks their hashes.
+6. Deletes the job and files, then confirms both are gone.
+
+If your laptop sleeps or dies, the compute still ends. Run `blueboxctl fetch RUN` later to collect the result.
+
+## What it does not do
+
+- **Cap your bill.** Limits work on estimates. The estimate leaves out internet traffic if the sandbox ever failed to block it, log lines that Google writes about the sandbox, and anything else in the project.
+- **Make untrusted code safe.** The sandbox passed one set of checks here, which is not proof. See the [threat model](docs/threat-model.md).
+- **Share a budget.** Daily limits work on one machine.
+- Install packages, build images, use GPUs or run services. Run more than 4 tasks at once, unless your configuration [explicitly allows it](#more-than-4-tasks).
+
+## Requirements
+
+| | |
+| --- | --- |
+| Computer | macOS. Checked on Apple silicon. Linux is untested; Windows does not work (the ledger uses `fcntl`) |
+| Python | 3.12 or later. The tests run on 3.12; the install below was also checked on 3.14 |
+| Installer | [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). uv can also provide Python |
+| For real runs | A Google Cloud project used only for this tool, the `gcloud` CLI to sign in, and access to the Cloud Run sandbox (Preview). The offline modes need none of this |
+
+## Install
+
+Some commands below end with a `# comment`. A new macOS terminal (zsh) does not accept those until you run `setopt interactive_comments` in it.
+
+From your copy of this repository:
+
+```bash
+uv tool install --constraints constraints.txt '.[gcp]'   # puts `blueboxctl` in ~/.local/bin
+blueboxctl --version
+blueboxctl --help
+```
+
+`[gcp]` adds the Google client libraries. Without it, `plan` and `setup` still work, but `run` stops with `client_missing`. If `blueboxctl` is not found, run `uv tool update-shell` and open a new terminal.
+
+`constraints.txt` holds the exact library versions that were tested. Without it, uv picks the newest compatible ones. No step needs `sudo`.
+
+**To remove everything on your computer:** run `blueboxctl reconcile` first, so that nothing is left in the cloud. (If you never started a run, skip this; it needs a configuration and a sign-in.) Then `uv tool uninstall blueboxctl`, and delete `~/.config/blueboxctl` and `~/.local/state/blueboxctl` (the record of your runs). The cloud project is yours to keep or delete.
+
+## Try it without an account
+
+**Dry run.** Without a configuration, it uses made-up names and the default limits, and says so.
+
+```bash
+blueboxctl run example:split --tasks 3 --timeout 1m --dry-run
+```
+
+**Simulation.** The same steps as a live run: checks, upload, tasks, collection, cleanup. Three scripts are built in:
+
+```bash
+blueboxctl run example:split --tasks 3 --timeout 1m --simulate     # succeeds, exit 0
+blueboxctl run example:fail --tasks 2 --timeout 1m --simulate      # one task fails, exit 10
+blueboxctl run example:slow --timeout 5s --simulate                # timed out, exit 11
+blueboxctl run example:split --simulate --max-estimated-cost 0.001 # refused, exit 3
+```
+
+Start one in the background, cancel it, and check that nothing is left:
+
+```bash
+blueboxctl run example:slow --simulate --detach    # prints the RUN name, such as sim0123456789ab
+blueboxctl cancel RUN --simulate                   # exit 12
+blueboxctl reconcile --simulate                    # nothing left
+```
+
+**Your own script** needs one more option, because the simulator runs it as a normal program, as you, with **no isolation**:
+
+```bash
+blueboxctl run examples/hello.py --input examples/numbers.json --tasks 2 --simulate --trust-script
+```
+
+Simulated runs have names that start with `sim`, and a ledger and budget of their own. Their times say nothing about Google Cloud.
+
+## One-time owner setup
+
+Do this once per project. It is the only part that needs project owner rights.
+
+1. **A dedicated project.** Create a new Google Cloud project that holds nothing else, and link it to billing yourself. Use the region `us-central1`: it is the only region in the packaged price table, so other regions are refused (exit 4).
+2. **The configuration.** Copy [`examples/config.example.toml`](examples/config.example.toml) to `~/.config/blueboxctl/config.toml` and replace every value: project, bucket name, the two identities and, if you want, a tighter `[policy]`. You can also pass `--config PATH` or set `BLUEBOX_CONFIG`.
+3. **The resources.** `blueboxctl setup --print` prints the `gcloud` commands for the services, a private bucket with no soft delete, no object versioning and a 2-day expiry, two identities without keys, and their permissions. **It never runs them.** Save them to a file (`blueboxctl setup --print > setup.sh`), read each one, replace `YOUR_ACCOUNT`, and run the file yourself with `bash -e setup.sh`. `-e` stops at the first error.
+4. **Budgets.** In the console, under Billing > Budgets, create a spend cap budget for the project's Cloud Run use and an alert budget for the whole project (step 7 of the printed setup). A spend cap is not instant and does not cover Cloud Storage.
+5. **The sandbox (Preview).** The script runs in a Cloud Run sandbox, which is a Preview feature. Not every account or region may have it, and you may need to accept Preview terms or turn it on in the console. If it is not available, runs end with `sandbox_failed` and the script never runs.
+6. **Sign in.** The tool uses your Application Default Credentials: `gcloud auth application-default login`. With `submitter_identity` set, it acts as that narrow identity through short-lived credentials. Without it, the tool acts with **all the rights of your own sign-in**, and warns. No key files are used. To sign out later: `gcloud auth application-default revoke`.
+
+## Each run
+
+```bash
+blueboxctl plan task.py --timeout 5m        # estimate and checks; nothing is sent
+blueboxctl run task.py --timeout 5m         # run, wait, collect, clean up
+blueboxctl run task.py --tasks 4 --detach   # submit four copies and return
+blueboxctl status RUN                       # look once, without waiting
+blueboxctl fetch RUN                        # wait, collect the outputs, clean up
+blueboxctl logs RUN
+blueboxctl cancel RUN                       # stop, then collect and clean up
+blueboxctl list --active                    # runs that are not finished
+blueboxctl reconcile                        # report anything this tool left in the project
+```
+
+Outputs land in `out/RUN/task-N/` unless you pass `--out DIR`. Only you can read them. A folder named `.bluebox-partial-*` is left from a command that was killed, and can be deleted. The text report says whether the compute **may still be active**, and ends with the next command to run, if there is one. Add `--json` to any command for one JSON document on standard output instead; see [JSON output](#json-output).
+
+### Time limits and the estimate
+
+- `--timeout` is the **script's** limit. The runner stops the script there. The **provider** stops the whole task 30 seconds later, even if your laptop is off. Retries are always 0.
+- The **estimate** counts, per task: the provider limit, 10 s of shutdown and a **120 s start-up allowance**. The allowance is a conservative planning assumption informed by measurements, not an observed maximum or a proven billing duration. In the live study, start-up took 11 to 97 s and was not billed; billed time matched task time with a 60 s minimum per task. That was an observation, not a guarantee. Each finished run reports its own observed start-up separately.
+- `--max-estimated-cost USD` is a **refusal threshold**: the run is refused before anything is created if the estimate is above it. It does not cap the bill, and it can only lower the per-run limit. The configuration's `[policy]` sets the per-run and daily limits.
+- **Billing data arrives hours later** (2 to 4 hours in the study). The tool never shows billed cost; `Usage` is derived from provider times and is not a bill.
+- The packaged prices are dated 2026-12-18. After 30 days, `plan` and `run` refuse with `price_stale` (exit 4) until `src/blueboxctl/prices.json` is checked and updated.
+
+### Fixed limits
+
+A `[policy]` can change the defaults, up to the fixed ceilings and never above them.
+
+| | Fixed ceiling | Default policy |
+| --- | ---: | ---: |
+| Tasks per run | **32** | **4** |
+| vCPU per task | 4 | 2 |
+| Memory per task | 16 GiB | 8 GiB |
+| Script time limit | 60 min | 60 min |
+| All tasks of a run together: vCPU (`max_total_vcpu`) | 32 | 8 |
+| … memory (`max_total_memory_gib`) | 64 GiB | 32 GiB |
+| … task-seconds (`max_total_task_seconds`) | 20,000 | 14,520 |
+| … output (`max_total_output_mib`) | 800 MiB | 200 MiB |
+| Estimate per run / per day | $5 / $20 | $0.50 / $2.00 |
+| Active runs on this computer | 10 | 2 |
+| Tasks per run × active runs | 32 | 8 |
+
+Task-seconds are tasks × (script limit + 30 s), the time after which the provider stops them. They leave out the shutdown and start-up time that the cost estimate adds. The default totals are what the default per-task limits allow together, so they only matter once you raise something. A request above any limit is refused (exit 3) before anything is created.
+
+### More than 4 tasks
+
+This needs an explicit `[policy]`: raise `max_tasks` **and** the totals, and allow one run at a time. For example, for up to 32 small tasks:
+
+```toml
+[policy]
+max_tasks = 32
+max_active_runs = 1          # required above 4 tasks
+max_cpu = 1
+max_memory_gib = 2
+max_output_mib = 1           # per task
+max_total_vcpu = 32
+max_total_memory_gib = 64
+max_total_task_seconds = 20000
+max_total_output_mib = 32
+max_estimated_cost_per_run_usd = "0.60"
+```
+
+The tool asks for every task at once, but **that does not prove that they ran together**. The report shows what the provider's times say: the start-up, how far apart the tasks started, and how many ran at the same time. It warns if the starts are more than 60 s apart or if fewer tasks than requested overlapped, and says *unknown* if a time is missing. In 5 live runs at 32 tasks and 3 at 8, all tasks ran together; 16 was only tested against the simulator.
+
+### What to expect
+
+- **Start-up is slow and varies:** 11 to 97 s from execution creation to task start. Short scripts are dominated by it.
+- **One cloud CPU is slower than a laptop core:** by about 3.9 times on the study's script (Apple M4). Four CPU models appeared, with nearly the same speed.
+- **Splitting helps, if the pieces are long enough.** Google bills at least 60 s per task.
+
+Measured on one script, one laptop and one region, in December 2026. Medians, from start to finish:
+
+| Same work | Laptop, 1 process | Laptop, all 10 cores | Cloud, 32 tasks | Cloud cost, list price |
+| --- | ---: | ---: | ---: | ---: |
+| Smaller job | 322 s | **84 s** | 147 s | $0.04 |
+| 5 times the numbers | not measured | 487 s | **381 s** (2 runs) | $0.16 |
+
+These are a few runs, not a promise, and a faster local computer beat both. All numbers are in [Benchmarks](docs/benchmarks.md). To repeat them, see `workloads/` and `experiments/local_baseline.py`.
+
+### When things go wrong
+
+| Situation | What to do |
+| --- | --- |
+| Laptop slept, network dropped, or you pressed Ctrl-C | The cloud run is not affected. Run `blueboxctl fetch RUN` (or `status`) when you are back |
+| Exit 6, "not submitted" | The sign-in, the network or a first check failed before anything was uploaded or created. Fix that and run the same command again; the same `--idempotency-key` is safe |
+| Exit 20 with "no job was created" | No compute was started, but files may have been uploaded. The same command can be repeated |
+| A cancel had no effect | Run `blueboxctl cancel RUN` again; each command sends one more |
+| "belongs to another project, region or bucket" | Use the `--config` that the run was started with. The commands that the tool prints include it |
+| Exit 20, "uncertain" | The tool could not confirm what happened, and will not resubmit. Follow the `Next` line: usually `blueboxctl fetch RUN` or `blueboxctl reconcile RUN` |
+| `held` | Outputs could not be verified, or files exist that no result explains. Read the problems, then `blueboxctl fetch RUN` again or `blueboxctl reconcile RUN --discard-outputs` |
+| Exit 30, cleanup incomplete | Something could not be deleted, also after a cancelled preparation. `blueboxctl reconcile RUN` retries. Files left behind are deleted by the bucket's 2-day rule |
+| Not sure anything is left | `blueboxctl reconcile` lists leftovers and deletes nothing |
+
+After a verified cleanup, the job and the run's files are gone. Log entries stay until the project's log retention ends them.
+
+## Exit codes
+
+| Code | Meaning | Code | Meaning |
+| ---: | --- | ---: | --- |
+| 0 | OK | 10 | The script failed |
+| 1 | Internal error | 11 | Timed out |
+| 2 | Invalid request or configuration | 12 | Cancelled, also before a job was created |
+| 3 | Refused by a limit | 20 | Uncertain: follow the `Next` line |
+| 4 | Price missing or stale | 30 | Cleanup incomplete |
+| 5 | Run not found in the local ledger | | |
+| 6 | Not submitted: the sign-in, the network or a first check failed before any upload or create call | | |
+
+- **5 comes before any sign-in.** `status`, `logs`, `fetch`, `cancel` and `reconcile RUN` look in the local ledger first. `status` and `fetch` also report a closed run without signing in. `reconcile RUN` always looks at the project again, so it finds anything that came back.
+- **6 is only used when nothing can have been sent.** The error says `"submitted": false`, with the code `auth_failed_before_submit`, `network_failed_before_submit` or `refused_before_submit`. No reservation is kept, so the same request can be repeated. `status` of such a run is also 6.
+- **20 with `auth_failed`** means that the sign-in failed for a known run, or for `reconcile`, which has to look at the project.
+- **20 with `"job_created": false`** means that uploading or creating the job failed for certain. No job exists, but some files may.
+
+## JSON output
+
+`--json` prints one document. Fields are added over time, not renamed or removed. `mode` is `live`, `simulated` or `dry_run`. Three separate facts about a run:
+
+| Field | Values |
+| --- | --- |
+| `compute_state` | Whether compute may still exist. `not_started`: no job was created. `unknown`: a create call may have arrived, or nobody saw the run end. `may_be_active`: submitted, and not yet seen to end. `ended`: the provider reported the end |
+| `workload.status` | What the script did: `succeeded`, `failed`, `timed_out`, `cancelled`, `unknown`, or null before collection |
+| `cleanup.status` | `pending`, `verified` or `failed` |
+
+`state` is the tool's own step in the ledger. `compute_state` is what was last seen, and only `status` or `fetch` refresh it.
+
+Once the execution has ended, `observed` also has these. `null` means unknown:
+
+| Field | Meaning |
+| --- | --- |
+| `observed.startup_s` | `first_task` and `last_task`: seconds from creating the execution to the first and last task start |
+| `observed.concurrency` | `start_spread_s`, `max_overlap` (the most tasks that ran at the same moment), `tasks_expected` and `tasks_with_times` |
+
+`outputs.verified` is true only if every task left a valid result and every file matched. A run that failed or was cancelled can have `false` there and still be fully cleaned up.
+
+`warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
+
+## Writing a script
+
+Use the Python standard library only. Your script gets:
+
+| Variable | Meaning |
+| --- | --- |
+| `BLUEBOX_INPUT_DIR` | Folder with your `--input` files, read-only |
+| `BLUEBOX_OUTPUT_DIR` | Write results here |
+| `BLUEBOX_TASK_INDEX`, `BLUEBOX_TASK_COUNT` | Which copy this is, with `--tasks` |
+
+Scratch files go in `/tmp`. Output stops being logged after 10,000 lines or 1 MiB per task, and `logs` shows the newest 2,000 lines that the container printed. Google's own system and audit entries are only in the Cloud console; audit entries name whoever ran the command. Up to 100 output files per task are collected, in at most 1,000 folders. Two names that differ only in upper and lower case are refused. Inputs, outputs and scratch files all use the task's memory. [`examples/hello.py`](examples/hello.py) is a small example.
+
+## Development
+
+```bash
+uv sync --extra gcp
+uv run pytest          # offline; the network is blocked; about 5 minutes
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+```
+
+## Documents
+
+| | |
+| --- | --- |
+| [SECURITY.md](SECURITY.md) | Supported use, limits, how to stop and clean up |
+| [Offline modes](docs/offline-modes.md) | What the dry run and the simulator do, and do not do |
+| [Benchmarks](docs/benchmarks.md) | All measured times, with the data in `benchmarks/` |
+| [Threat model](docs/threat-model.md) | What is protected, by whom, and what was not checked |
+| [Provider assumptions](docs/provider-assumptions.md) | What the tool expects from Google Cloud, and what was seen |
+
+## Contributing
+
+This is one person's research project, with no promised support. Bug reports and small fixes are welcome: run the development checks above, and add a test. Never include project names, account names, tokens or private data. Report security problems as [SECURITY.md](SECURITY.md) says, not in an issue.
+
+Licensed under [Apache-2.0](LICENSE).

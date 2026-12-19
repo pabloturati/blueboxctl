@@ -1,0 +1,51 @@
+order,run,script_limit_s,status,exit,end_to_end_s,startup_s,task_s,script_s,cpu,billable_s_estimated,cleanup
+1,V1,60,sandbox_failed,10,,40.7,4.2,,Intel Xeon 2.20GHz,60,verified
+2,V1-r2,60,isolation_failed,10,37.8,18.5,6.2,,AMD EPYC 7B13,60,verified
+3,V1-r3,60,isolation_failed,10,97.1,78.0,5.7,,Intel Xeon 2.20GHz,60,verified
+4,V1-r4,60,succeeded,0,132.3,89.7,25.6,19.438,Intel Xeon 2.00GHz,60,verified
+5,V2,60,failed (18 of 20 checks),10,49.3,30.8,6.8,0.220,Intel Xeon 2.00GHz,60,verified
+6,V2b,60,succeeded,0,44.9,26.1,5.3,0.696,Intel Xeon 2.00GHz,60,verified
+7,V2-r2,60,succeeded (21 of 21 checks),0,105.5,88.6,5.1,0.471,Intel Xeon 2.00GHz,60,verified
+8,E13,60,timed_out by the provider,11,,55.0,102.1,,,102.1,verified
+9,E02,240,timed_out,11,390.3,72.4,245.6,240.004,AMD EPYC 7B13,245.6,verified
+10,E02-r2,480,succeeded,0,333.9,63.7,253.3,247.643,Intel Xeon 2.20GHz,253.3,verified
+11,E13-r2,60,timed_out (provider: failed),,,33.6,102.1,,,102.1,verified
+12,E13-r3,60,timed_out (provider: failed),,,77.9,101.8,,,101.8,verified
+13,E06-1,60,timed_out (provider: failed),-15,169.186,93.8,64.9,60.0,AMD EPYC 7B13,64.9,verified
+14,E06-2,60,timed_out (provider: failed),-15,160.573,81.9,67.8,60.0,Intel Xeon 2.80GHz,67.8,verified
+15,E06-3,60,timed_out (provider: failed),-15,148.276,72.6,66.3,60.0,Intel Xeon 2.00GHz,66.3,verified
+16,E07-1,60,failed,7,102.209,83.3,5.0,0.2,AMD EPYC 7B13,60,verified
+17,E07-2,60,failed,7,76.009,57.9,7.2,0.2,AMD EPYC 7B13,60,verified
+18,E07-3,60,failed,7,74.322,54.4,7.3,0.2,Intel Xeon 2.00GHz,60,verified
+19,E08-1,480,succeeded,0,,31.5,241.6,235.7,Intel Xeon 2.20GHz,241.6,verified
+20,E08-2,480,succeeded,0,,86.8,246.3,241.6,Intel Xeon 2.00GHz,246.3,verified
+21,E08-3,480,succeeded,0,,80.9,253.1,247.3,AMD EPYC 7B13,253.1,verified
+22,E09-cancel-1,480,cancelled,,,56.3,26.8,23.2,Intel Xeon 2.20GHz,60,verified
+23,E09-cancel-2,480,cancelled,,,21.1,,20.6,Intel Xeon 2.00GHz,,verified
+24,E09-cancel-3,480,cancelled,,,29.5,27.9,22.2,Intel Xeon 2.00GHz,60,verified
+25,E09-repeat,60,succeeded,0,,25.4,26.0,19.8,Intel Xeon 2.00GHz,60,verified
+26,E09-cancel-4,480,cancelled,,107.745,65.4,27.0,22.6,Intel Xeon 2.20GHz,60,verified
+27,E12-N2-1 (native scripted),480,succeeded,0,331.479,61.7,243.8,239.7 (sandbox do),,243.8,verified
+28,E02-r3,480,succeeded,0,322.003,51.2,252.2,245.7,AMD EPYC 7B13,252.2,verified
+29,E12-N2-2 (native scripted),480,succeeded,0,299.438,28.2,248.5,242.7 (sandbox do),,248.5,verified
+30,E02-r4,480,succeeded,0,316.217,56.1,246.8,238.4,Intel Xeon 2.80GHz,246.8,verified
+31,E12-N2-3 (native scripted),480,succeeded,0,314.351,47.9,239.8,235.5 (sandbox do),,239.8,verified
+32,E12-N1 (native typed),480,succeeded,0,319,21.7,250.3,247.1 (sandbox do),,250.3,verified
+33,E12-cancel (native typed),480,cancelled,,153,89.0,38.9,,,60,verified
+34,E04-pilot-4 (diagnostic),60,succeeded,0,121.468,88.3/88.4/88.5/88.3,11.1/11.1/10.3/11.1,4.7/5.0/4.9/5.7,AMD EPYC 7B13/Intel Xeon 2.00GHz/Intel Xeon 2.20GHz/Intel Xeon 2.80GHz,240,verified
+35,E03-short-1,60,succeeded,0,73.913,28.0,23.9,19.2,AMD EPYC 7B13,60,verified
+36,E03-short-2,60,succeeded,0,73.168,35.6,25.5,20.2,Intel Xeon 2.80GHz,60,verified
+37,E03-short-3,60,succeeded,0,73.264,38.1,25.1,19.7,Intel Xeon 2.20GHz,60,verified
+38,E03-long-1,1800,succeeded,0,1330.174,43.6,1274.0,1268.2,Intel Xeon 2.20GHz,1274.0,verified
+39,E04-2-1,1200,succeeded,0,703.889,62.5/62.5,608.5/629.5,598.5/624.6,AMD EPYC 7B13/Intel Xeon 2.80GHz,1238.0,verified
+40,E04-4-1,900,succeeded,0,442.973,79.7/79.7/79.7/79.8,297.8/317.4/324.5/339.4,291.2/312.0/319.7/333.2,AMD EPYC 7B13/Intel Xeon 2.00GHz/Intel Xeon 2.20GHz,1279.1,verified
+41,E03-long-2 (laptop asleep: end-to-end not valid),1800,succeeded,0,,30.7,1242.7,1238.5,AMD EPYC 7B13,1242.7,verified
+42,E04-2-2 (laptop asleep: end-to-end not valid),1200,succeeded,0,,11.5/97.2,600.0/686.8,592.1/679.9,Intel Xeon 2.00GHz/Intel Xeon 2.80GHz,1286.8,verified
+43,E04-4-2 (laptop asleep: end-to-end not valid),900,succeeded,0,,84.6/84.5/84.6/84.4,294.2/329.4/317.8/342.4,288.2/324.5/310.5/337.5,AMD EPYC 7B13/Intel Xeon 2.00GHz,1283.8,verified
+44,E03-long-3 (laptop asleep: end-to-end not valid),1800,succeeded,0,,49.5,1228.2,1223.1,Intel Xeon 2.00GHz,1228.2,verified
+45,E04-2-3,1200,succeeded,0,760.443,92.2/92.3,586.8/655.5,580.6/650.0,AMD EPYC 7B13/Intel Xeon 2.20GHz,1242.3,verified
+46,E04-4-3,900,succeeded,0,398.921,41.4/41.5/41.4/41.5,291.1/306.5/310.9/333.6,287.0/301.5/304.5/327.5,AMD EPYC 7B13/Intel Xeon 2.00GHz/Intel Xeon 2.20GHz,1242.1,verified
+47,E03-long-2r,1800,succeeded,0,1349.799,86.9,1252.7,1247.6,Intel Xeon 2.00GHz,1252.7,verified
+48,E04-2-2r (unexplained 8 min client stall),1200,succeeded,0,1202.751,41.3/41.3,603.5/647.1,599.2/642.7,AMD EPYC 7B13,1250.6,verified
+49,E04-4-2r,900,succeeded,0,384.891,27.2/27.1/27.1/27.1,301.8/315.0/315.2/339.8,295.0/309.3/310.9/335.2,AMD EPYC 7B13/Intel Xeon 2.00GHz,1271.8,verified
+50,E03-long-3r,1800,succeeded,0,1288.982,40.5,1238.3,1231.4,Intel Xeon 2.00GHz,1238.3,verified

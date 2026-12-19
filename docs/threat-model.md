@@ -1,0 +1,117 @@
+# Threat model
+
+**Date:** 2026-12-18 · This describes what the tool protects, how, and where that stops. It is the project's own review, not a certification or a penetration test.
+
+## What it is for
+
+One trusted person runs **their own** Python script, from their own computer, in a Google Cloud project used for nothing else. The script may have bugs. The time, size and number of tasks are bounded, and it has no network access.
+
+**It is not** a safe place for hostile code, a multi-user service, or a limit on your bill.
+
+## What is protected
+
+| Asset | Main risk |
+| --- | --- |
+| Google credentials and tokens | Reaching the script, a log, a report or the repository |
+| Money | Work started twice, left running, or larger than agreed |
+| Other things in the project | Being deleted or changed by cleanup |
+| Files on the computer | Being overwritten, or written outside the output folder |
+| The script, inputs and outputs | Being lost, mixed up or read by others |
+| The truth of the report | Saying "succeeded" or "cleaned up" when that is not known |
+
+## Who could cause harm
+
+| Actor | Treated as |
+| --- | --- |
+| The operator | Trusted. Can raise limits in the configuration, use another state folder, or use the console. Nothing here stops a trusted administrator |
+| The script | Trusted intent, possibly buggy. The sandbox limits the damage if a script goes wrong |
+| Input and output data | May be malformed or malicious |
+| A second process, terminal or computer | Accidental races are expected |
+| The container image and Python packages | Trusted once chosen; see [Supply chain](#supply-chain) |
+| Google Cloud | Trusted to enforce its own limits. May answer late, unclearly or not at all |
+
+## How data moves, and who enforces what
+
+```
+ your computer                     Google Cloud project (dedicated)
+ ┌───────────────────┐  upload    ┌──────────────────────────────────────────┐
+ │ blueboxctl          │──────────▶ │ private bucket   runs/<run>/in, out       │
+ │ config, ledger    │  create    │                      ▲ mounted            │
+ │ your Google login │──────────▶ │ Cloud Run job: OUTER RUNNER (trusted)     │
+ │                   │            │   worker identity, bucket, time limit     │
+ │                   │            │   ┌─────────────────────────────────────┐ │
+ │                   │  download  │   │ SANDBOX (Preview): your script      │ │
+ │ outputs, checked  │◀────────── │   │ no bucket, credentials or internet  │ │
+ └───────────────────┘  delete    │   └─────────────────────────────────────┘ │
+                                  └──────────────────────────────────────────┘
+```
+
+| Enforced by | Controls |
+| --- | --- |
+| **The command on your computer** | Limits on size, time, tasks and estimated cost. One create call per run. Ownership checks before deleting. Hash and name checks on downloads. Other computers and the console are outside its view |
+| **The outer runner (trusted code)** | Checks input hashes. Starts the script only in the sandbox, after an isolation check. Applies the script's time, output and log limits. It needs the worker identity to read inputs and write results; the script is never given it |
+| **Google Cloud** | The time limit for each task, the number of retries (0), the sandbox, access rights, memory, and the bucket's 2-day expiry |
+| **You** | The project, its permissions, budgets, the image and the script |
+
+An application check is not a provider guarantee. If the computer dies, only Google's controls remain: the task's time limit, zero retries and the bucket expiry.
+
+## What Google documents, and what it does not
+
+Read 2026-12-18 in the official documentation (links below). "Observed" means seen in this project's 64 live jobs: the 58 in [`benchmarks/`](benchmarks.md#data), and 6 later checks of the fixes.
+
+| Topic | Documented | Not documented, or weaker than it sounds |
+| --- | --- | --- |
+| Sandbox isolation | "Sandboxes isolate process execution." They run "within the same instance as your container, sharing its allocated CPU and memory" | The technology is not named. There is no list of what it does not protect against. It is a Preview feature, offered "as is". Not a separate machine |
+| Sandbox network | Outbound traffic is blocked by default | *Observed* blocked in a full probe. A small check before every script tries the metadata server, one internet address and one Google API address. Nobody tried to get around it |
+| Credentials | Sandboxes do not inherit the container's environment. By default they cannot reach the metadata server, which hands out tokens | The mechanism is not described |
+| Root file system | Writable by default in a template sandbox | The tool asks for a read-only one |
+| Time limit | Task timeout, then a stop signal and a forced stop 10 s later | *Observed* 3 of 3 times with a script that ignored the signal |
+| Zero retries | With 0, "tasks only run once and are not retried on failure". During maintenance, tasks without GPUs are moved while running, not restarted | No stated "at most once" guarantee for every kind of failure. *Observed*: no repeat in the 253 task runs of those 58 jobs |
+| Spend cap | Covers Cloud Run, per project and month | "Isn't instant and any cost overages are billed as normal" |
+| File expiry | Deletes files after 2 days | No guaranteed time. Can take a day or more longer |
+| CPU | Only "variable CPU platforms" | Speed varies a little between runs |
+
+**Why the passed probe is not a security proof.** It tried a fixed list of ordinary actions: read a token, open connections, see the bucket, write outside the allowed folders. All were refused. It did not attack the sandbox, its launcher or the kernel. It passed twice at full strength, in one region, on a Preview feature that can change. It supports "a buggy script does not reach the network or credentials by accident". It does not support "a determined attacker cannot get out".
+
+## Scenarios
+
+| What goes wrong | What limits it | What remains |
+| --- | --- | --- |
+| The script loops forever | Runner limit; Google's limit 30 s later | Cost up to the estimate |
+| The computer dies during a run | Google's limit, zero retries. `fetch` later collects and cleans up | The job entry and files stay until then. An ended job costs nothing; files expire |
+| The create call gets no clear answer | It is never sent again. The run is looked up by its exact name | You may have to wait and run `reconcile` |
+| The same request is sent twice | The same key gives the same run, locally and in the bucket | After a completed cleanup **and** a lost ledger, the same key can run again |
+| The script tries to read credentials or use the network | The sandbox; an environment built from scratch; a check before each script | The sandbox is a Preview feature |
+| The script writes links, odd names or huge output | Checked in the runner and again on the computer | Output that breaks a rule is refused or held |
+| The script lies about its own result | It can only affect its own run | A script can fake its own exit code. Its result is a claim |
+| Cleanup runs with another project's configuration | Refused before anything is read or changed | – |
+| Cleanup meets something it did not create | Exact name, labels, installation ID and version are checked | Anyone with your project rights can still delete by hand |
+| A task is run again by Google | The runner refuses if the task already started or has a result | The check is not atomic, so two starts at the same moment could both pass. A repeat could still be billed |
+| The worker identity is misused by changed runner code | The identity reaches one bucket only | It can change other runs' files in that bucket. The runner file is not signed. Use one run at a time if that matters |
+| The daily limit is avoided | – | It is per computer and per state folder. It guards against accidents, not against the operator |
+| A simulation touches something real | Its own ledger, made-up names, and no Google client. Run names of the two modes are refused by the other one. Your own script needs `--trust-script` | With that option the script runs on your computer, as you, with no isolation. See [Offline modes](offline-modes.md) |
+| Logs reveal data | Reports do not include secrets | Whatever the script prints goes to Cloud Logging and stays for the project's retention time |
+
+## Supply chain
+
+- The tool itself has no dependency. Real runs use three Google client libraries and what they need. Exact tested versions and hashes are in `uv.lock`.
+- The runner uses only Python's standard library. The container image is pinned by digest, not by name. It is the official `python` slim image and is not rebuilt here, so **its own vulnerabilities and updates are yours to follow**.
+- Nothing is downloaded or run by the installer except these packages.
+
+## Not checked
+
+- Attacks on the sandbox, its launcher or the kernel.
+- Google's isolation between customers.
+- The contents of the container image.
+- Linux and Windows computers.
+- Behaviour on accounts, regions or machine sizes other than those in the study.
+
+## Sources
+
+Read 2026-12-18, on docs.cloud.google.com:
+- Sandbox: `run/docs/code-execution`, `run/docs/configuring/jobs/sandboxes`, `run/docs/reference/sandbox-cli`
+- Jobs: `run/docs/container-contract`, `run/docs/configuring/task-timeout`, `run/docs/configuring/max-retries`, `run/docs/jobs-retries`, `run/docs/managing/job-executions`
+- Access: `run/docs/reference/iam/roles`, `iam/docs/roles-permissions/run`, `storage/docs/access-control/iam-roles`
+- Money and files: `billing/docs/how-to/budgets-spend-caps`, `storage/docs/lifecycle`, `storage/docs/soft-delete`
+
+More detail: [provider-assumptions.md](provider-assumptions.md).

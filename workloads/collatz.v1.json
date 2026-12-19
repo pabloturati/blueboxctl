@@ -1,0 +1,20 @@
+{
+  "sizes": {
+    "short": {
+      "limit": 1250000,
+      "sha256": "368658208e70f68bb12995178f69a826fcbeeffc8fe293d824acb2d4bc543850"
+    },
+    "medium": {
+      "limit": 13000000,
+      "sha256": "125242adc90c5230f5ba2fc4bac63ea1533e8b0bef3068cd15b3f1f6d33f87e7"
+    },
+    "long": {
+      "limit": 60000000,
+      "sha256": "b22c1e6d42ec2dca7f61f70a981a78ea767311cadc43b64dbfc90f5c3565696a"
+    },
+    "xl": {
+      "limit": 300000000,
+      "sha256": "89a8a4f2a8c30d7f23190f246b6e537617b22acbf55ff87a83b65635bae9ec07"
+    }
+  }
+}

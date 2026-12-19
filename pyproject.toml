@@ -1,0 +1,79 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "blueboxctl"
+version = "0.2.0.dev0"
+description = "Run one bounded Python script on ephemeral Google Cloud compute, and confirm nothing is left behind."
+readme = "README.md"
+requires-python = ">=3.12"
+# The "Private ::" classifier blocks an upload to PyPI.
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+classifiers = ["Private :: Do Not Upload"]
+dependencies = []
+
+[project.optional-dependencies]
+gcp = [
+  "google-cloud-run>=0.16.3",
+  "google-cloud-storage>=2.18",
+  "google-cloud-logging>=3.11",
+]
+
+[project.scripts]
+blueboxctl = "blueboxctl.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13", "types-protobuf>=5", "pyyaml>=6"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/blueboxctl"]
+
+# An explicit list, so that a new internal document or evidence file is never packaged by
+# accident. tests/test_package.py checks the result.
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/blueboxctl",
+  "tests",
+  "examples",
+  "workloads",
+  "experiments/local_baseline.py",
+  "experiments/native",
+  "benchmarks",
+  "docs/benchmarks.md",
+  "docs/offline-modes.md",
+  "docs/provider-assumptions.md",
+  "docs/threat-model.md",
+  "README.md",
+  "SECURITY.md",
+  "constraints.txt",
+  "LICENSE",
+  "NOTICE",
+  "uv.lock",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "S", "PT"]
+ignore = [
+  "S603",   # argument lists only, never a shell
+  "S101",   # assert is used for type narrowing
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B018"]
+"workloads/*" = ["S"]
+"experiments/*" = ["S"]
+
+[tool.mypy]
+strict = true
+files = ["src", "experiments"]
+python_version = "3.12"

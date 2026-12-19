@@ -1,0 +1,41 @@
+# blueboxctl configuration: an EXAMPLE with made-up values. Replace every value.
+# Copy it to ~/.config/blueboxctl/config.toml, or pass --config PATH, or set BLUEBOX_CONFIG.
+# `blueboxctl plan` and `blueboxctl setup --print` read it without contacting the cloud.
+schema_version = 1
+
+# A dedicated project that holds nothing else. Prices are packaged for us-central1 only.
+project = "my-bluebox-lab"
+region = "us-central1"
+
+# A private bucket in the same region, used only for run files.
+bucket = "my-bluebox-lab-runs"
+
+# The identity the job runs as. It can reach the one bucket and nothing else.
+worker_identity = "bluebox-worker@my-bluebox-lab.iam.gserviceaccount.com"
+
+# Optional: the narrow identity you act as, with short-lived credentials.
+submitter_identity = "bluebox-submitter@my-bluebox-lab.iam.gserviceaccount.com"
+
+# The container image, pinned by digest.
+# python:3.12.13-slim, multi-platform digest read from Docker Hub on 2026-12-16
+image = "python:3.12.13-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36"
+
+# Optional. No value can go above the tool's fixed limits
+# (4 vCPU, 16 GiB, 32 tasks, 60 minutes). max_tasks x max_active_runs can be 32 at most.
+# The defaults are shown in comments.
+[policy]
+max_active_runs = 1                     # default 2
+max_output_mib = 10                     # per task; default 50
+# max_cpu = 2
+# max_memory_gib = 8
+# max_tasks = 4                         # more needs max_active_runs = 1; at most 32
+# max_timeout_minutes = 60
+# max_input_mib = 10
+# Totals over all tasks of one run. Raise them too if you raise max_tasks.
+# max_total_vcpu = 8                    # at most 32
+# max_total_memory_gib = 32             # at most 64
+# max_total_task_seconds = 14520        # tasks x (script limit + 30 s); at most 20000
+# max_total_output_mib = 200            # tasks x max_output_mib; at most 800
+# max_estimated_cost_per_run_usd = "0.50"   # at most 5. Refusal thresholds on estimates,
+# max_estimated_cost_per_day_usd = "2.00"   # at most 20. Not caps on the bill
+# price_max_age_days = 30

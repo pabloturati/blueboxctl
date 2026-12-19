@@ -1,0 +1,86 @@
+# E12: the same job as the tool's, for `gcloud run jobs replace`. run.sh fills in @NAMES@.
+# The flags of `gcloud run jobs create` cannot define a sandbox template; this format can.
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: "@RUN@"
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+  labels:
+    study: e12-native
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+      labels:
+        study: e12-native
+    spec:
+      parallelism: 1
+      taskCount: 1
+      template:
+        spec:
+          serviceAccountName: "@WORKER@"
+          maxRetries: 0
+          timeoutSeconds: "510"
+          containers:
+          - image: "@IMAGE@"
+            sandboxLauncher: true
+            command: ["/bin/sh", "-c"]
+            args:
+            - |
+              set -eu
+              cp /bluebox/in/collatz.py /bluebox/in/params.json /bluebox/sandbox-input/
+              chmod 777 /bluebox/sandbox-work
+              date +'sandbox requested %s.%N'
+              timeout 480 /usr/local/gcp/bin/sandbox do --sandbox-name=native --stdin=false \
+                --template=script --write=false --workdir=/tmp \
+                --mount=type=volume,src=sandbox-input,dst=/sandbox/input,readonly \
+                --mount=type=volume,src=sandbox-work,dst=/sandbox/work \
+                --env=BLUEBOX_INPUT_DIR=/sandbox/input \
+                --env=BLUEBOX_OUTPUT_DIR=/sandbox/work \
+                -- /usr/local/bin/python3 -u /sandbox/input/collatz.py
+              date +'sandbox finished %s.%N'
+              test -f /bluebox/sandbox-work/histogram.json
+              test ! -L /bluebox/sandbox-work/histogram.json
+              cp /bluebox/sandbox-work/histogram.json /bluebox/out/
+            resources:
+              limits:
+                cpu: "1"
+                memory: 2048Mi
+            volumeMounts:
+            - name: in
+              mountPath: /bluebox/in
+            - name: out
+              mountPath: /bluebox/out
+            - name: sandbox-input
+              mountPath: /bluebox/sandbox-input
+            - name: sandbox-work
+              mountPath: /bluebox/sandbox-work
+          sandboxes:
+            templates:
+            - name: script
+              image: "@IMAGE@"
+          volumes:
+          - name: in
+            csi:
+              driver: gcsfuse.run.googleapis.com
+              readOnly: true
+              volumeAttributes:
+                bucketName: "@BUCKET@"
+                mountOptions: only-dir=runs/@RUN@/in
+          - name: out
+            csi:
+              driver: gcsfuse.run.googleapis.com
+              readOnly: false
+              volumeAttributes:
+                bucketName: "@BUCKET@"
+                mountOptions: only-dir=runs/@RUN@/out
+          - name: sandbox-input
+            emptyDir:
+              medium: Memory
+              sizeLimit: 17Mi
+          - name: sandbox-work
+            emptyDir:
+              medium: Memory
+              sizeLimit: 17Mi

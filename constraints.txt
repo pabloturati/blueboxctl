@@ -1,0 +1,28 @@
+certifi==2026.11.20
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+charset-normalizer==3.5.3
+cryptography==51.0.1
+google-api-core==2.46.2
+google-auth==2.63.7
+google-cloud-appengine-logging==1.11.0
+google-cloud-audit-log==0.6.3
+google-cloud-core==2.9.2
+google-cloud-logging==3.17.3
+google-cloud-run==0.16.3
+google-cloud-storage==3.18.1
+google-crc32c==1.9.1
+google-resumable-media==2.11.1
+googleapis-common-protos==1.76.0
+grpc-google-iam-v1==0.14.6
+grpcio==1.86.1
+grpcio-status==1.86.1
+idna==3.22
+opentelemetry-api==1.46.1
+proto-plus==1.29.0
+protobuf==7.37.0
+pyasn1==0.6.5
+pyasn1-modules==0.4.2
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+requests==2.34.2
+typing-extensions==4.16.0
+urllib3==2.8.1

@@ -1,0 +1,363 @@
+"""A fake cloud kept in a folder, so separate processes can share it.
+
+It mimics the provider contract as documented, and runs the real runner as a real
+process. Its timings say nothing about Google Cloud.
+
+Run as a module, it plays the provider for one execution: start the tasks, enforce the
+provider's own time limit (SIGTERM, then SIGKILL), and record what happened.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from ..errors import AlreadyExists, ProviderError
+from ..provider import (
+    EXECUTION_TOKEN,
+    BucketFacts,
+    ExecutionView,
+    JobSpec,
+    JobView,
+    ObjectView,
+    TaskView,
+    job_name,
+)
+from .sandbox import kill_tree
+
+HERE = __package__ or "blueboxctl.simulator"
+
+
+def save(path: Path, value: dict[str, Any]) -> None:
+    side = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    side.write_text(json.dumps(value))
+    side.replace(path)
+
+
+class FakeCloud:
+    """``mode``: "inline" finishes during create; "spawn" runs detached; "manual" waits."""
+
+    hurried = False
+
+    def __init__(
+        self,
+        root: Path,
+        mode: str = "inline",
+        now: Callable[[], float] = time.time,
+        tidy: bool = False,
+    ) -> None:
+        self.root = root
+        self.mode = mode
+        self.tidy = tidy  # remove each task's private folder once it has ended
+        self.now = now
+        self.calls: list[str] = []
+        self.faults: dict[str, list[Any]] = {}
+        self.facts = BucketFacts("US-CENTRAL1", 0, True, 2)
+        for name in ("jobs", "objects", "executions"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+
+    # --- fault injection --------------------------------------------------------------
+
+    def fail(self, method: str, *errors: Exception | None, after: bool = False) -> None:
+        """Queue errors for coming calls. ``after`` applies the call, then raises."""
+        self.faults.setdefault(method, []).extend((error, after) for error in errors)
+
+    def _call[T](self, method: str, action: Callable[[], T]) -> T:
+        self.calls.append(method)
+        with (self.root / "calls.log").open("a") as log:
+            log.write(method + "\n")
+        queue = self.faults.get(method, [])
+        error, after = queue.pop(0) if queue else (None, False)
+        if error and not after:
+            raise error
+        value = action()
+        if error:
+            raise error
+        return value
+
+    def count(self, method: str) -> int:
+        log = self.root / "calls.log"
+        return log.read_text().splitlines().count(method) if log.exists() else 0
+
+    @property
+    def writes(self) -> int:
+        names = ("create_job", "upload", "delete_job", "delete_object", "cancel_execution")
+        return sum(self.count(name) for name in names)
+
+    # --- the provider contract --------------------------------------------------------
+
+    def _job(self, name: str) -> Path:
+        return self.root / "jobs" / f"{name}.json"
+
+    def _execution(self, name: str) -> Path:
+        return self.root / "executions" / f"{name}.json"
+
+    def bucket_facts(self) -> BucketFacts:
+        return self._call("bucket_facts", lambda: self.facts)
+
+    def _view(self, path: Path) -> JobView:
+        raw = json.loads(path.read_text())
+        return JobView(raw["name"], raw["labels"], raw.get("launch_error"), "etag")
+
+    def list_jobs(self) -> list[JobView]:
+        paths = sorted((self.root / "jobs").glob("*.json"))
+        return self._call("list_jobs", lambda: [self._view(path) for path in paths])
+
+    def get_job(self, name: str) -> JobView | None:
+        path = self._job(name)
+        return self._call("get_job", lambda: self._view(path) if path.exists() else None)
+
+    def create_job(self, spec: JobSpec) -> None:
+        def action() -> None:
+            path = self._job(spec.name)
+            if path.exists():
+                raise AlreadyExists("already_exists", "AlreadyExists")
+            save(path, {"name": spec.name, "labels": spec.labels})
+            with (self.root / "started.log").open("a") as log:
+                log.write(spec.name + "\n")
+            name = f"{spec.name}-{EXECUTION_TOKEN}"
+            save(self._execution(name), {"state": "pending", "created": self.now()})
+            plan = {
+                "execution": str(self._execution(name)),
+                "folder": str(self.root / "objects" / spec.prefix),
+                "tasks": spec.tasks,
+                "timeout": spec.provider_timeout_s,
+                "grace": 10,
+                "tidy": self.tidy,
+            }
+            override = self.root / "timing.json"  # tests shorten the provider's limits
+            if override.exists():
+                plan |= json.loads(override.read_text())
+            if self.mode == "inline":
+                play_provider(plan)
+            elif self.mode == "spawn":
+                # The player keeps this lock for as long as it lives. Who can take it knows that
+                # the player is gone, also after a restart of the computer.
+                with self._lock_file(name).open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    subprocess.Popen(
+                        [sys.executable, "-I", "-m", f"{HERE}.cloud", json.dumps(plan)],
+                        env=clean_environment(),  # nothing of the caller's is passed on
+                        start_new_session=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        pass_fds=[lock.fileno()],
+                    )
+
+        self._call("create_job", action)
+
+    def delete_job(self, job: JobView) -> None:
+        def action() -> None:
+            execution = f"{job.name}-{EXECUTION_TOKEN}"
+            if self.tidy and not remove_boxes(self._execution(execution)):
+                raise ProviderError("folder_remains", "a task's private folder cannot be deleted")
+            self._job(job.name).unlink(missing_ok=True)
+
+        self._call("delete_job", action)
+
+    def _lock_file(self, execution: str) -> Path:
+        return self.root / "executions" / f"{execution}.lock"
+
+    def _settle_lost(self, execution: str) -> None:
+        """Record the end of an execution whose player was killed."""
+        record, path = self._execution(execution), self._lock_file(execution)
+        if not path.exists():
+            return
+        with path.open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # alive
+            state = json.loads(record.read_text())  # read again: it may just have finished
+            if state["state"] in ("pending", "running"):
+                kill_tree(naming=f"{self.root}/objects/runs/{run_of(execution)}/")
+                kill_tree(naming=box_of(record, ""))
+                now = time.time()
+                state |= {"state": "failed", "completed": now, "message": "simulator stopped"}
+                save(record, {"started": now} | state)
+
+    def set_execution(self, job: str, **changes: Any) -> None:
+        path = self._execution(f"{job}-{EXECUTION_TOKEN}")
+        save(path, (json.loads(path.read_text()) if path.exists() else {}) | changes)
+
+    def get_execution(self, job: str, execution: str) -> ExecutionView | None:
+        def action() -> ExecutionView | None:
+            path = self._execution(execution)
+            if not path.exists() or not self._job(job).exists():
+                return None
+            raw = json.loads(path.read_text())
+            if raw["state"] in ("pending", "running"):
+                self._settle_lost(execution)
+                raw = json.loads(path.read_text())
+            return ExecutionView(
+                execution,
+                raw["state"],
+                raw.get("created"),
+                raw.get("started"),
+                raw.get("completed"),
+                raw.get("retried", 0),
+                raw.get("message", ""),
+                tuple(TaskView(*item) for item in raw.get("tasks", [])),
+            )
+
+        return self._call("get_execution", action)
+
+    def cancel_execution(self, job: str, execution: str) -> None:
+        def action() -> None:
+            (self.root / "executions" / f"{execution}.json.cancel").touch()
+            if self.mode == "manual":
+                self.set_execution(job, state="cancelled", completed=self.now())
+
+        self._call("cancel_execution", action)
+
+    def list_objects(self, prefix: str) -> list[ObjectView]:
+        def action() -> list[ObjectView]:
+            base = self.root / "objects"
+            found = []
+            for path in sorted(base.rglob("*")):
+                name = path.relative_to(base).as_posix()
+                if path.is_file() and name.startswith(prefix):
+                    info = path.stat()
+                    found.append(ObjectView(name, info.st_size, info.st_mtime_ns))
+            return found
+
+        return self._call("list_objects", action)
+
+    def put(self, name: str, data: bytes) -> None:
+        path = self.root / "objects" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def upload(self, name: str, data: bytes) -> None:
+        def action() -> None:
+            if (self.root / "objects" / name).exists():
+                raise AlreadyExists("already_exists", "PreconditionFailed")
+            self.put(name, data)
+
+        self._call("upload", action)
+
+    def download(self, item: ObjectView) -> bytes:
+        return self._call("download", (self.root / "objects" / item.name).read_bytes)
+
+    def delete_object(self, item: ObjectView) -> None:
+        path = self.root / "objects" / item.name
+        self._call("delete_object", lambda: path.unlink(missing_ok=True))
+
+    def logs(self, job: str, execution: str) -> list[str]:
+        path = self.root / "executions" / f"{execution}.json.log"
+        if not path.exists():
+            raise ProviderError("provider_rejected", "NotFound")
+        return self._call("logs", lambda: path.read_text(errors="replace").splitlines())
+
+
+def clean_environment() -> dict[str, str]:
+    """Only the search path: no credentials, home folder or settings of the caller."""
+    return {"PATH": os.environ.get("PATH", os.defpath)}
+
+
+def play_provider(plan: dict[str, Any]) -> None:
+    """Run every task once. This is the only thing that ends a stubborn container."""
+    record = Path(plan["execution"])
+    cancel = record.with_name(record.name + ".cancel")
+    folder = Path(plan["folder"])
+    state: dict[str, Any] = json.loads(record.read_text())
+    state |= {"state": "running", "started": time.time()}
+    save(record, state)
+    running = {}
+    with record.with_name(record.name + ".log").open("wb") as log:
+        for index in range(plan["tasks"]):
+            env = {
+                **clean_environment(),
+                "CLOUD_RUN_TASK_INDEX": str(index),
+                "CLOUD_RUN_TASK_COUNT": str(plan["tasks"]),
+                "CLOUD_RUN_TASK_ATTEMPT": "0",
+                "FAKE_BOX": box_of(record, index),
+                "FAKE_SANDBOX_FAULT": plan.get("sandbox_fault", ""),
+                # Ends a container even if this process was killed and cannot.
+                "FAKE_LIFE_S": str(plan["timeout"] + plan["grace"] + 60),
+            }
+            command = [
+                sys.executable,
+                "-I",
+                "-m",
+                f"{HERE}.container",
+                str(folder / "in/runner.py"),
+                str(folder / "in"),
+                str(folder / "out"),
+            ]
+            running[index] = (
+                subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True),
+                time.time(),
+            )
+        tasks: dict[int, list[Any]] = {}
+        signalled: float | None = None
+        while len(tasks) < len(running):
+            for index, (process, began) in running.items():
+                if index not in tasks and process.poll() is not None:
+                    tasks[index] = [index, began, time.time(), process.returncode, 0]
+            elapsed = time.time() - state["started"]
+            if signalled is None and (elapsed >= plan["timeout"] or cancel.exists()):
+                signalled = time.time()
+                for process, _ in running.values():
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGTERM)
+            if signalled is not None and time.time() - signalled >= plan["grace"]:
+                for process, _ in running.values():
+                    end_container(process)
+            time.sleep(0.02)
+    if plan.get("tidy"):
+        remove_boxes(record)  # if that fails, deleting the job tries again and reports it
+    codes = [item[3] for item in tasks.values()]
+    final = "cancelled" if cancel.exists() else "failed" if any(codes) else "succeeded"
+    state |= {"state": final, "completed": time.time(), "tasks": [tasks[i] for i in sorted(tasks)]}
+    save(record, state)
+
+
+def box_of(record: Path, index: int | str) -> str:
+    """A task's private folder."""
+    return str(record.with_name(f"{record.stem}.box-{index}"))
+
+
+def run_of(execution: str) -> str:
+    return execution.removeprefix(job_name("")).removesuffix(f"-{EXECUTION_TOKEN}")
+
+
+def remove_boxes(record: Path) -> bool:
+    """Delete the private folders of one execution. False if something is left."""
+    boxes = [path for path in record.parent.iterdir() if str(path).startswith(box_of(record, ""))]
+    for box in boxes:
+        if box.is_symlink():  # a script can do that; never follow it
+            box.unlink()
+            continue
+        # Read-only copies and the script's own folders may have no write bits.
+        box.chmod(0o700)
+        for folder, names, _ in os.walk(box):
+            for name in names:
+                path = Path(folder, name)
+                if not path.is_symlink():
+                    with contextlib.suppress(OSError):
+                        path.chmod(0o700)
+        shutil.rmtree(box, ignore_errors=True)
+    return not any(box.exists() for box in boxes)
+
+
+def end_container(process: subprocess.Popen[bytes]) -> None:
+    """Ending a container ends every process in it, including its sandboxes."""
+    if process.poll() is not None:
+        return
+    kill_tree(process.pid)
+
+
+if __name__ == "__main__":
+    play_provider(json.loads(sys.argv[1]))

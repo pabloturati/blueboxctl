@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-18",
+  "currency": "USD",
+  "sources": {
+    "compute": "https://cloud.google.com/run/pricing",
+    "storage": "https://cloud.google.com/storage/pricing",
+    "network": "https://cloud.google.com/vpc/network-pricing"
+  },
+  "regions": {
+    "us-central1": {
+      "vcpu_second": "0.000018",
+      "gib_second": "0.000002",
+      "storage_gib_month": "0.020",
+      "class_a_per_1000": "0.005",
+      "class_b_per_1000": "0.0004",
+      "internet_out_gib": "0.12"
+    }
+  }
+}

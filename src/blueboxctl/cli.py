@@ -1,0 +1,916 @@
+"""Command line: arguments in, text or one JSON document out, stable exit codes."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import sys
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, NoReturn
+
+from . import __version__, simulator
+from .config import (
+    HARD_MAX_TASKS,
+    MIB,
+    RUNNER_MARGIN_S,
+    SHUTDOWN_S,
+    STARTUP_ALLOWANCE_S,
+    STARTUP_NOTE,
+    Config,
+    Policy,
+    Request,
+    build_request,
+    load_config,
+)
+from .errors import (
+    EXIT_CLEANUP,
+    EXIT_INTERNAL,
+    EXIT_INVALID,
+    EXIT_OK,
+    EXIT_PRICE,
+    EXIT_REFUSED,
+    EXIT_UNCERTAIN,
+    BlueBoxError,
+    Cancelled,
+    InvalidInput,
+    JobNotCreated,
+    NotSubmitted,
+    ProviderAmbiguous,
+    ProviderAuthError,
+    ProviderError,
+    Uncertain,
+)
+from .estimate import packaged_table
+from .ledger import Ledger, Record
+from .lifecycle import (
+    Clock,
+    Lifecycle,
+    cleanup_failed,
+    compute_state,
+    exit_code,
+    is_simulated,
+    make_run_id,
+    may_compute,
+    not_submitted,
+    nothing_sent,
+    report,
+)
+from .owner_setup import setup_text
+from .provider import MAX_LOG_LINES, Provider, execution_name, job_name
+
+ProviderFactory = Callable[[Config], Provider]
+# Errors with these exit codes are raised before any create call is sent.
+_NOTHING_SENT = (EXIT_INVALID, EXIT_REFUSED, EXIT_PRICE)
+_CONTROL = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+    r"|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"  # these change the reading direction
+)
+
+
+def clean_text(text: str) -> str:
+    """Remove terminal control sequences from text the cloud sent back."""
+    return _CONTROL.sub("", text)
+
+
+def google(config: Config) -> Provider:
+    if config.simulated:  # the mode check comes first; this is the second lock
+        raise InvalidInput("simulated_run", "a simulated run never uses a cloud client")
+    try:
+        from .gcp import connect
+    except ImportError:
+        raise InvalidInput(
+            "client_missing", "install the Google clients: pip install 'blueboxctl[gcp]'"
+        ) from None
+    return connect(config)
+
+
+class Parser(argparse.ArgumentParser):
+    """Options must be written in full: an abbreviation could hide ``--json`` or a deletion."""
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(allow_abbrev=False, **options)
+
+    def error(self, message: str) -> NoReturn:
+        raise InvalidInput("usage", message)
+
+
+def _request_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "script",
+        type=Path,
+        metavar="TASK.py",
+        help="a self-contained, standard-library script; or, offline only, a built-in one: "
+        + ", ".join(simulator.EXAMPLE + name for name in simulator.EXAMPLES),
+    )
+    parser.add_argument(
+        "--timeout",
+        default="10m",
+        metavar="DURATION",
+        help="the script's time limit, such as 90s, 10m or 1h (default: 10m). The runner "
+        f"stops the script at this limit; the provider stops the whole task {RUNNER_MARGIN_S} s "
+        "later, even if this computer is off. The estimate also counts "
+        f"{SHUTDOWN_S} s of shutdown and a {STARTUP_ALLOWANCE_S} s start-up allowance, "
+        f"which is {STARTUP_NOTE}",
+    )
+    parser.add_argument("--cpu", type=int, default=1, help="vCPUs per task: 1, 2 or 4 (default: 1)")
+    parser.add_argument("--memory", default="2Gi", help="memory per task, e.g. 4Gi (default: 2Gi)")
+    parser.add_argument(
+        "--tasks",
+        type=int,
+        default=1,
+        help=f"parallel copies of the script (default: 1; at most {Policy.max_tasks}, unless the "
+        f"configuration's [policy] raises max_tasks; never above {HARD_MAX_TASKS})",
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="an input file for the script; repeat for more",
+    )
+    parser.add_argument(
+        "--max-estimated-cost",
+        metavar="USD",
+        help="refuse the run before anything is created if its upper estimate is above this "
+        "amount. A refusal threshold, not a bill cap: the bill is not limited by it. It can "
+        "only be lower than the policy's per-run limit",
+    )
+    # Test-only: see experiment E13. It removes the runner's limit, never the provider's.
+    parser.add_argument("--provider-stop-test", action="store_true", help=argparse.SUPPRESS)
+
+
+def _simulate_option(parser: Any, text: str) -> None:
+    parser.add_argument("--simulate", action="store_true", help=text)
+
+
+def build_parser() -> Parser:
+    shared = Parser(add_help=False)
+    shared.add_argument("--json", action="store_true", help="print one JSON document on stdout")
+    shared.add_argument(
+        "--config",
+        type=Path,
+        metavar="PATH",
+        help="configuration file (default: $BLUEBOX_CONFIG, else ~/.config/blueboxctl/config.toml)",
+    )
+
+    parser = Parser(
+        prog="blueboxctl",
+        description="Run one bounded Python script on ephemeral cloud compute, "
+        "bring the outputs back and confirm the cleanup.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+
+    def add(name: str, text: str) -> argparse.ArgumentParser:
+        return commands.add_parser(name, help=text, description=text, parents=[shared])
+
+    _request_options(add("plan", "Validate and estimate. Does not contact the cloud."))
+    run = add(
+        "run",
+        "Submit, wait, collect the outputs and clean up. If this computer sleeps or the "
+        "command stops, the cloud run still finishes, at the latest at its time limit; "
+        "collect it later with "
+        "`blueboxctl fetch RUN`.",
+    )
+    _request_options(run)
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="only check and estimate, exactly like `blueboxctl plan`; nothing is started",
+    )
+    _simulate_option(
+        mode,
+        "run against a simulated cloud on this computer: no account, no network, no cost. "
+        "The whole run is played through, but its times say nothing about Google Cloud",
+    )
+    run.add_argument(
+        "--trust-script",
+        action="store_true",
+        help="with --simulate: run your own script as a normal program on this computer, as "
+        "you, with NO isolation. The built-in examples do not need it",
+    )
+    run.add_argument("--out", type=Path, metavar="DIR", help="new output folder (default: out/RUN)")
+    run.add_argument(
+        "--idempotency-key",
+        metavar="KEY",
+        help="the same key with the same request returns the same run instead of a new one",
+    )
+    run.add_argument(
+        "--detach",
+        action="store_true",
+        help="return after submission; collect later with `blueboxctl fetch RUN`",
+    )
+    for name, text in (
+        ("status", "Refresh one run from the provider."),
+        ("logs", "Print a run's log lines."),
+        ("fetch", "Wait for a run, collect its outputs and clean up."),
+        ("cancel", "Stop a run, then collect and clean up."),
+    ):
+        command = add(name, text)
+        command.add_argument("run", metavar="RUN")
+        _simulate_option(command, "the run is a simulated one")
+    listing = add("list", "List runs in the local ledger.")
+    listing.add_argument("--active", action="store_true", help="only unfinished runs")
+    _simulate_option(listing, "list the simulated runs instead")
+    reconcile = add("reconcile", "Report leftovers, or settle one named run.")
+    reconcile.add_argument("run", nargs="?", metavar="RUN")
+    _simulate_option(reconcile, "look at the simulated cloud instead")
+    choice = reconcile.add_mutually_exclusive_group()
+    choice.add_argument(
+        "--discard-outputs",
+        action="store_true",
+        help="clean up a run that has ended, without collecting its outputs",
+    )
+    choice.add_argument(
+        "--delete-unlisted", action="store_true", help="delete a named run the ledger has lost"
+    )
+    setup = add("setup", "Print the owner's one-time setup commands. Never runs them.")
+    setup.add_argument("--print", action="store_true", required=True)
+    return parser
+
+
+EPILOG = """\
+try it offline, with no account and no cost:
+  blueboxctl run example:split --tasks 3 --dry-run     check and estimate only
+  blueboxctl run example:split --tasks 3 --simulate    play a whole run on this computer
+
+typical use:
+  blueboxctl plan task.py                 check and estimate; nothing is sent
+  blueboxctl run task.py --timeout 5m     run, collect the outputs, clean up
+  blueboxctl run task.py --detach         submit and return
+  blueboxctl fetch RUN                    collect a run later, then clean up
+  blueboxctl list --active                runs that are not finished
+  blueboxctl reconcile                    report anything this tool left in the project
+
+The estimate is an upper planning figure, not a bill and not a bill cap.
+If this computer sleeps or loses the network, the cloud run is not affected:
+run `blueboxctl fetch RUN` (or `status`, `cancel`, `reconcile`) when it is back.
+
+exit codes: 0 ok, 1 internal error, 2 invalid, 3 refused, 4 price unavailable,
+  5 not found, 6 not submitted (sign-in or network failed first; safe to repeat),
+  10 failed, 11 timed out, 12 cancelled, 20 uncertain, 30 cleanup incomplete"""
+
+_COMPUTE = {
+    "not_started": "not started; nothing was sent to the cloud",
+    "unknown": "UNKNOWN: the submission may have reached the provider (it is never sent again)",
+    "may_be_active": "may still be active; the provider stops it at its time limit",
+    "ended": "ended",
+}
+_COMPUTE_NO_JOB = "not started; no job was created, but files may have been uploaded"
+_COMPUTE_NO_EVIDENCE = "UNKNOWN: the provider never confirmed that it ended"
+_WARNINGS = {
+    "concurrency_unknown": "the provider's times are incomplete, so it is not known how many "
+    "tasks ran at the same time",
+    "no_submitter_identity": "without submitter_identity in the configuration, the tool acts "
+    "with all rights of your own Google sign-in",
+    "start_spread_above_60_s": "the tasks did not start together (waves or slow starts)",
+    "overlap_below_task_count": "some tasks started only after others had ended",
+}
+_EXAMPLE_CONFIG = "example_configuration"
+_WARNINGS[_EXAMPLE_CONFIG] = (
+    "no configuration was found, so this uses made-up names and the default limits; a real "
+    "run needs your own configuration"
+)
+_COMPUTE_UNCOLLECTED = "ended; the outputs are not collected yet"
+
+_HINTS = {
+    "estimate_above_limit": "shorten --timeout, or use fewer --tasks or less --memory; "
+    "the per-run limit is in the configuration's [policy]",
+    "cost_limit_loosened": "--max-estimated-cost can only lower the policy's per-run limit",
+    "daily_limit": "the daily total resets at midnight UTC; `blueboxctl list` shows today's runs",
+    "too_many_active": "finish or settle a run first: `blueboxctl list --active`",
+    "too_many_active_remote": "another machine has runs in the project; `blueboxctl reconcile`",
+    "above_policy": "see the [policy] section of the configuration; it cannot go above "
+    "the tool's fixed limits",
+    "price_stale": "the packaged price table is too old; check current list prices "
+    "and update prices.json before running",
+    "price_missing": "only regions in the packaged price table can be used",
+    "config_not_found": "copy examples/config.example.toml to ~/.config/blueboxctl/config.toml "
+    "and edit it, or pass --config. To try the tool without one: "
+    "blueboxctl run example:split --simulate",
+    "client_missing": "install with the gcp extra, for example: uv tool install '.[gcp]'",
+    "auth_failed": "sign in again (gcloud auth application-default login), then repeat "
+    "the command; a run already submitted is not affected",
+    "auth_failed_before_submit": "sign in (gcloud auth application-default login), then run "
+    "the same command again; the same --idempotency-key is safe to reuse",
+    "network_failed_before_submit": "run the same command again when the network is back; "
+    "the same --idempotency-key is safe to reuse",
+    "refused_before_submit": "check that the project and bucket exist, and that the acting "
+    "identity has the roles from `blueboxctl setup --print`",
+    "provider_unclear": "the network or the provider did not answer. If this computer slept "
+    "or went offline, the cloud run is not affected; repeat the command when it is back",
+}
+
+
+def _simulated(options: argparse.Namespace) -> bool:
+    return bool(getattr(options, "simulate", False))
+
+
+def _mode(arguments: list[str]) -> str:
+    """For errors, which may come before the options are understood."""
+    if "--simulate" in arguments:
+        return "simulated"
+    if "--dry-run" in arguments or arguments[:1] == ["plan"]:
+        return "dry_run"
+    return "live"
+
+
+def _hint(error: BlueBoxError) -> str | None:
+    if isinstance(error, JobNotCreated):
+        return "run the same command again; the same --idempotency-key is safe to reuse"
+    return _HINTS.get(error.code)
+
+
+def _config_option(options: argparse.Namespace) -> str:
+    """What the next command needs to find the same run: `` --simulate`` and `` --config PATH``.
+
+    The path is quoted, and left out if the next command would read the same file anyway.
+    """
+    mode = " --simulate" if _simulated(options) else ""
+    if options.config is None or options.config.absolute() == _default_config().absolute():
+        return mode
+    return f"{mode} --config {shlex.quote(str(options.config.absolute()))}"
+
+
+def _with_options(text: str, options: str) -> str:
+    """Complete the commands that a message names in backticks."""
+    return re.sub(r"`(blueboxctl [^`]*)`", lambda found: f"`{found[1]}{options}`", text)
+
+
+def _home(variable: str, fallback: str) -> Path:
+    value = os.environ.get(variable)
+    return Path(value) if value else Path.home() / fallback
+
+
+def _default_config() -> Path:
+    return _home("BLUEBOX_CONFIG", ".config/blueboxctl/config.toml")
+
+
+def _next_steps(record: Record, options: str) -> list[tuple[str, str]]:
+    """What to run next, with a few words on what it does. Human output only."""
+    run, state = f"{record.run_id}{options}", record.state
+    if record.done:
+        again = (f"blueboxctl reconcile {run}", "delete the uploaded files that are left")
+        return [again] if cleanup_failed(record) else []
+    if state in ("pending", "running", "cancelling") and compute_state(record) == "ended":
+        return [(f"blueboxctl fetch {run}", "collect the outputs and clean up")]
+    if state in ("pending", "running"):
+        return [
+            (f"blueboxctl fetch {run}", "wait, collect the outputs and clean up"),
+            (f"blueboxctl status {run}", "check once without waiting"),
+            (f"blueboxctl cancel {run}", "stop it, then collect and clean up"),
+        ]
+    if state == "cancelling":
+        return [(f"blueboxctl fetch {run}", "wait for the stop, collect and clean up")]
+    if state == "held":
+        return [
+            (f"blueboxctl reconcile {run} --discard-outputs", "clean up without the outputs"),
+            (f"blueboxctl fetch {run}", "try to collect again, once the problem is fixed"),
+        ]
+    if state in ("submitting", "submit_unknown"):
+        return [(f"blueboxctl reconcile {run}", "find out whether it started, then settle it")]
+    if state == "prepared":
+        return [(f"blueboxctl reconcile {run}", "discard it; it never reached the cloud")]
+    if state in ("cleaning", "cleanup_failed"):
+        return [(f"blueboxctl reconcile {run}", "retry the cleanup")]
+    return [(f"blueboxctl fetch {run}", "finish collecting and clean up")]
+
+
+def _cpu_models(tasks: list[dict[str, Any]]) -> str | None:
+    models = [
+        (item["index"], clean_text(str((item.get("environment") or {}).get("cpu", ""))))
+        for item in tasks
+    ]
+    models = [(index, model) for index, model in models if model]
+    if not models:
+        return None
+    counts = Counter(model for _, model in models)
+    if len(counts) == 1 or len(models) > 4:  # one line per task would be unreadable
+        return "; ".join(
+            f"{model} ({count} task{'s' if count > 1 else ''})"
+            for model, count in counts.most_common()
+        )
+    return "; ".join(f"task {index}: {model}" for index, model in models)
+
+
+def _compute_line(record: Record) -> str:
+    state = compute_state(record)
+    if state == "ended" and record.state in ("pending", "running", "cancelling"):
+        return _COMPUTE_UNCOLLECTED
+    if state == "not_started" and not nothing_sent(record):
+        return _COMPUTE_NO_JOB
+    if state == "unknown" and record.state not in ("submitting", "submit_unknown"):
+        return _COMPUTE_NO_EVIDENCE
+    return _COMPUTE[state]
+
+
+def _schedule_lines(observed: dict[str, Any]) -> list[str]:
+    """Observed start-up and overlap. Says unknown when the provider's times are missing."""
+    seen, startup = observed.get("concurrency"), observed.get("startup_s")
+    if not seen:
+        return []
+    lines = ["Start-up    unknown"]
+    if startup:
+        first, last = startup["first_task"], startup["last_task"]
+        span = f"{first} s" if first == last else f"{first} to {last} s"
+        lines = [f"Start-up    {span} from creation to task start, observed"]
+    count, overlap, spread = seen["tasks_expected"], seen["max_overlap"], seen["start_spread_s"]
+    if count > 1:
+        missing = count - seen["tasks_with_times"]
+        together = (
+            f"unknown: times are missing for {missing} of {count} tasks"
+            if overlap is None
+            else f"up to {overlap} of {count} tasks ran at the same time"
+        )
+        starts = "unknown start spread" if spread is None else f"starts spread over {spread} s"
+        lines.append(f"Overlap     {together}; {starts}")
+    return lines
+
+
+def _outputs_text(work: dict[str, Any], outputs: dict[str, Any]) -> str:
+    count = outputs["files"]
+    text = f"{count} file{'s' if count > 1 else ''}" if count else "none collected"
+    if outputs.get("problems") or (work["status"] == "unknown" and not outputs["verified"]):
+        return f"{text}, NOT verified"
+    if count:
+        text += ", hashes match"
+    expected = work.get("tasks_expected", 0)
+    if missing := expected - work.get("tasks_with_valid_result", 0):
+        text += f"; {missing} of {expected} task{'s' if expected > 1 else ''} left no result"
+    return text
+
+
+def _human(record: Record, options: str = "") -> str:
+    data = report(record)
+    work, cleanup, observed = data["workload"], data["cleanup"], data["observed"] or {}
+    simulated = data["mode"] == "simulated"
+    mark = " (simulated)" if simulated else ""
+    lines = ["SIMULATED   on this computer; nothing here is a Google Cloud time or cost"]
+    lines = [
+        *(lines if simulated else []),
+        f"Run         {record.run_id} ({record.state})",
+        f"Compute     {_compute_line(record)}",
+    ]
+    if data["estimate"]:
+        lines.append(
+            f"Estimate    ${data['estimate']['total_usd']} upper estimate "
+            f"(compute ${data['estimate']['compute_upper_usd']}); not a maximum bill"
+            + ("; simulated, so nothing is charged" if simulated else "")
+        )
+    if work["status"]:
+        detail = f", exit {work['exit_code']}" if work.get("exit_code") is not None else ""
+        detail += f", {work['category']}" if work.get("category") else ""
+        lines.append(f"Workload    {work['status']}{detail}")
+        if models := _cpu_models(work.get("tasks") or []):
+            lines.append(f"CPU         {models}")
+        outputs = data["outputs"]
+        lines.append(f"Outputs     {_outputs_text(work, outputs)}")
+        if outputs.get("directory"):
+            lines.append(f"            {outputs['directory']}")
+        lines += [f"            {clean_text(item)}" for item in outputs.get("problems", [])]
+    lines += [line + mark for line in _schedule_lines(observed)]
+    if observed.get("approx_billable_task_seconds") is not None:
+        seconds = observed["approx_billable_task_seconds"]
+        lines.append(
+            f"Usage       about {seconds} billable task-seconds (minimum 60 per task), "
+            f"from provider times; not a bill{mark}"
+        )
+    reason = f" ({cleanup['reason']})" if cleanup.get("reason") else ""
+    lines.append(f"Cleanup     {cleanup['status']}{reason}")
+    if simulated:
+        lines.append("Billing     none: a simulated run costs nothing")
+    elif record.state == "closed":
+        lines.append("Billing     not known yet; billing data arrives hours later")
+    lines += [
+        f"Warning     {item}" + (f": {_WARNINGS[item]}" if item in _WARNINGS else "")
+        for item in data["warnings"]
+    ]
+    steps = _next_steps(record, options)
+    width = max((len(command) for command, _ in steps), default=0)
+    for number, (command, meaning) in enumerate(steps):
+        label = "Next" if number == 0 else ""
+        lines.append(f"{label:<12}{command:<{width}}  # {meaning}")
+    return "\n".join(lines)
+
+
+def _identity(config: Config) -> str:
+    return config.submitter_identity or "your own Google sign-in (no submitter_identity is set)"
+
+
+def _human_plan(plan: dict[str, Any], config: Config, request: Request, today: date) -> str:
+    cost = plan["estimate"]
+    policy = config.policy
+    names = ", ".join(f"{item['name']} ({item['bytes']} bytes)" for item in plan["uploads"])
+    breakdown = cost["breakdown_usd"]
+    age = (today - date.fromisoformat(cost["prices_as_of"])).days
+    tasks, totals = plan["tasks"], plan["totals"]
+    today_usd = Decimal(plan["reserved_today_usd"])
+    reserved = f"${today_usd} reserved today" if today_usd else "nothing reserved today"
+    return "\n".join(
+        [
+            "DRY RUN     checks and estimate only; sign-in, permissions and quota are not checked",
+            f"Project     {plan['project']} ({plan['region']})",
+            f"Acts as     {_identity(config)}",
+            f"Uploads     {names}",
+            f"Size        {tasks} task{'s' if tasks > 1 else ''} x {plan['cpu']} vCPU, "
+            f"{plan['memory_mib']} MiB",
+            f"Limits      script {plan['script_timeout_s']} s; the provider stops each task at "
+            f"{plan['provider_timeout_s']} s; 0 retries",
+            f"Together    {totals['vcpu']} vCPU, {totals['memory_mib']} MiB, at most "
+            f"{totals['task_seconds']} task-seconds and {totals['output_bytes'] // MIB} MiB "
+            "of outputs",
+            f"Estimate    ${cost['total_usd']}, an upper estimate; not a maximum bill",
+            f"            compute     ${cost['compute_upper_usd']}  {tasks} x "
+            f"{cost['billed_seconds_per_task']} s: {plan['provider_timeout_s']} s limit + "
+            f"{SHUTDOWN_S} s shutdown + {STARTUP_ALLOWANCE_S} s start-up allowance",
+            f"            the start-up allowance is {STARTUP_NOTE}",
+            f"            storage     ${breakdown['storage']}",
+            f"            operations  ${breakdown['operations']}",
+            f"            download    ${breakdown['download']}  outputs at their size limit",
+            f"Prices      list prices dated {cost['prices_as_of']}, {age} day"
+            f"{'' if age == 1 else 's'} old "
+            + (
+                f"(refused after {policy.price_max_age_days} days)"
+                if policy.price_max_age_days < _ANY_AGE
+                else "(a real run refuses old prices; this example does not)"
+            ),
+            f"Refuses     above ${request.cost_limit} for this run, or above "
+            f"${policy.max_estimated_cost_per_day_usd} a day on this computer ({reserved})",
+            f"Policy      up to {policy.max_tasks} tasks, {policy.max_cpu} vCPU, "
+            f"{policy.max_memory_gib} GiB and {policy.max_timeout_minutes} min per run; "
+            f"{policy.max_active_runs} active at a time",
+            f"            all tasks together: {policy.max_total_vcpu} vCPU, "
+            f"{policy.max_total_memory_gib} GiB, {policy.max_total_task_seconds} task-seconds, "
+            f"{policy.max_total_output_mib} MiB of outputs",
+            f"Not capped  {cost['not_bounded'][0]}",
+            *(f"            {item}" for item in cost["not_bounded"][1:]),
+            *(f"Warning     {item}: {_WARNINGS[item]}" for item in plan["warnings"]),
+            "Nothing was sent to the cloud.",
+        ]
+    )
+
+
+_ANY_AGE = 36_500
+
+
+def _example_config(config: Config = simulator.CONFIG, *, simulated: bool) -> Config:
+    """Made-up names. Old prices are fine here, because nothing can be billed."""
+    policy = replace(config.policy, price_max_age_days=_ANY_AGE)
+    return replace(simulator.CONFIG, policy=policy, simulated=simulated)
+
+
+class App:
+    def __init__(self, options: argparse.Namespace, factory: ProviderFactory, clock: Clock) -> None:
+        self.options = options
+        self.simulated = _simulated(options)
+        self.warnings: list[str] = []
+        self.check_mode()
+        self.config = self.choose_config()
+        self.config_option = _config_option(options)
+        self.state = _home("BLUEBOX_STATE", ".local/state/blueboxctl")
+        if self.simulated:
+            # A ledger, a budget and a "cloud" of its own. The real factory is dropped here.
+            self.state /= "simulated"
+            factory = self.simulator
+        self.factory = factory
+        self.clock = clock
+
+    def simulator(self, config: Config) -> Provider:
+        return simulator.connect(self.state / "cloud")
+
+    def check_mode(self) -> None:
+        """Refuse a mix of modes before anything is read or written."""
+        options = self.options
+        run_id = getattr(options, "run", None)
+        if isinstance(run_id, str) and is_simulated(run_id) != self.simulated:
+            if self.simulated:
+                raise InvalidInput("real_run", "this is not a simulated run; leave out --simulate")
+            raise InvalidInput("simulated_run", "this is a simulated run; add --simulate")
+        if options.command not in ("plan", "run"):
+            return
+        offline = self.simulated or options.command == "plan" or options.dry_run
+        trusted = getattr(options, "trust_script", False)
+        if trusted and not self.simulated:
+            raise InvalidInput("usage", "--trust-script only goes with --simulate")
+        if str(options.script).startswith(simulator.EXAMPLE):
+            if not offline:
+                raise InvalidInput(
+                    "example_is_offline",
+                    "the built-in examples do not run on Google Cloud; add --simulate or --dry-run",
+                )
+        elif self.simulated and not trusted:
+            raise InvalidInput(
+                "script_not_trusted",
+                "--simulate would run your script as a normal program on this computer, with no "
+                "isolation; add --trust-script if you trust it, or use a built-in example",
+            )
+
+    def choose_config(self) -> Config:
+        options = self.options
+        if self.simulated:
+            # Only the limits are taken from a file, and only from one that was named.
+            named = load_config(options.config) if options.config else simulator.CONFIG
+            return _example_config(named, simulated=True)
+        path = options.config or _default_config()
+        offline = options.command == "plan" or getattr(options, "dry_run", False)
+        named_elsewhere = options.config or os.environ.get("BLUEBOX_CONFIG")
+        if offline and not named_elsewhere and not path.exists():
+            self.warnings.append(_EXAMPLE_CONFIG)
+            return _example_config(simulated=False)
+        return load_config(path)
+
+    def lifecycle(self, provider: bool = True) -> Lifecycle:
+        self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ledger = Ledger(self.state, self.mode)
+        return Lifecycle(
+            self.config,
+            ledger,
+            packaged_table(),
+            self.factory(self.config) if provider else None,
+            self.clock,
+            lambda text: print(f"blueboxctl: {text}", file=sys.stderr, flush=True),
+        )
+
+    def existing(self) -> tuple[Lifecycle, Record]:
+        """Look the run up in the local ledger first. A finished run rarely needs a client."""
+        lifecycle = self.lifecycle(provider=False)
+        record = lifecycle.known(self.options.run)
+        look_again = self.options.command == "reconcile" or (
+            self.options.command == "cancel" and may_compute(record)
+        )
+        return (lifecycle if record.done and not look_again else self.lifecycle()), record
+
+    @property
+    def mode(self) -> str:
+        return "simulated" if self.simulated else "live"
+
+    def request(self, key: str) -> Request:
+        options = self.options
+        name = str(options.script)
+        builtin = name.startswith(simulator.EXAMPLE)
+        return build_request(
+            self.config,
+            simulator.example(name) if builtin else options.script,
+            inputs=options.input,
+            timeout=options.timeout,
+            cpu=options.cpu,
+            memory=options.memory,
+            tasks=options.tasks,
+            key=key,
+            max_estimated_cost=options.max_estimated_cost,
+            provider_stop_test=options.provider_stop_test,
+        )
+
+    def show(self, value: dict[str, Any], text: str) -> None:
+        print(json.dumps(value, sort_keys=True) if self.options.json else text)
+
+    def show_run(self, record: Record) -> int:
+        self.show_record(record)
+        return exit_code(record)
+
+    def show_record(self, record: Record) -> None:
+        self.show(report(record, self.config_option), _human(record, self.config_option))
+
+    def follow(self, lifecycle: Lifecycle, run_id: str, action: Callable[[], Record]) -> int:
+        """Finish a run. If that fails part-way, still report the run and what to do next."""
+        try:
+            return self.show_run(action())
+        except BlueBoxError as error:
+            return self.show_error(lifecycle, run_id, error)
+
+    def show_error(self, lifecycle: Lifecycle, run_id: str, error: BlueBoxError) -> int:
+        record = lifecycle.ledger.find(run_id)
+        if record is None or record.done:
+            raise error
+        message = clean_text(error.message)
+        options = self.config_option
+        data = report(record, options) | {"error": {"code": error.code, "message": message}}
+        problem = _with_options(message, options)
+        text = f"{_human(record, options)}\nProblem     {error.code}: {problem}"
+        if hint := _hint(error):
+            text += f"\n            {_with_options(hint, options)}"
+        self.show(data, text)
+        return error.exit_code
+
+    def plan(self) -> int:
+        request = self.request("plan")
+        plan = self.lifecycle(provider=False).plan(request)
+        plan |= {"mode": "dry_run", "warnings": self.warnings + plan["warnings"]}
+        today = datetime.fromtimestamp(self.clock.now(), UTC).date()
+        self.show(plan, _human_plan(plan, self.config, request, today))
+        return EXIT_OK
+
+    def run(self) -> int:
+        if self.options.dry_run:
+            return self.plan()
+        key = self.options.idempotency_key or secrets.token_hex(16)
+        request = self.request(key)
+        local = self.lifecycle(provider=False)
+        local.price(request)  # refuse before building a client
+        run_id = make_run_id(self.config, key)
+        known = local.ledger.find(run_id)
+        try:
+            # A repeated request for a closed run only reads the ledger.
+            lifecycle = local if known and known.state == "closed" else self.lifecycle()
+        except (ProviderAuthError, ProviderAmbiguous) as error:
+            # Another command with this key may have sent something, even just now.
+            if nothing_sent(local.ledger.find(run_id)):
+                raise not_submitted(error) from error
+            return self.show_error(local, run_id, error)
+        if self.simulated:
+            print(f"blueboxctl: SIMULATED run {run_id}, on this computer only", file=sys.stderr)
+            if self.options.trust_script:
+                print("blueboxctl: your script runs here with NO isolation", file=sys.stderr)
+        else:
+            print(f"blueboxctl: run {run_id}, LIVE on Google Cloud", file=sys.stderr)
+            print(f"blueboxctl: acting as {_identity(self.config)}", file=sys.stderr)
+        if not self.config.submitter_identity:
+            print(f"blueboxctl: warning: {_WARNINGS['no_submitter_identity']}", file=sys.stderr)
+        try:
+            record = lifecycle.submit(request, self.options.out)
+        except (Uncertain, ProviderError) as error:
+            return self.show_error(lifecycle, run_id, error)
+        if self.options.detach:
+            self.show_record(record)
+            return EXIT_OK
+        try:
+            return self.follow(lifecycle, run_id, lambda: lifecycle.finish(run_id))
+        except KeyboardInterrupt:
+            print(
+                f"\nblueboxctl: stopped watching run {run_id}. Its compute may still be active;\n"
+                f"the provider stops it at its time limit.\n"
+                f"  resume: blueboxctl fetch {run_id}{self.config_option}\n"
+                f"  stop:   blueboxctl cancel {run_id}{self.config_option}",
+                file=sys.stderr,
+            )
+            return EXIT_UNCERTAIN
+
+    def status(self) -> int:
+        lifecycle, record = self.existing()
+        if not record.done and record.state != "prepared":
+            record, _, _ = lifecycle.refresh(record)
+        self.show_record(record)
+        # A healthy run in progress is not an error for a status query.
+        return EXIT_OK if record.state in ("pending", "running") else exit_code(record)
+
+    def logs(self) -> int:
+        run_id = self.lifecycle(provider=False).known(self.options.run).run_id
+        lifecycle = self.lifecycle()  # logs are always read from the provider
+        lines = lifecycle.provider.logs(job_name(run_id), execution_name(run_id))
+        older = len(lines) > MAX_LOG_LINES
+        if older:
+            print(
+                f"blueboxctl: earlier lines are missing; these are the newest {MAX_LOG_LINES}",
+                file=sys.stderr,
+            )
+        lines = [clean_text(line) for line in lines[-MAX_LOG_LINES:]]
+        self.show(
+            {
+                "schema_version": 1,
+                "mode": self.mode,
+                "run_id": run_id,
+                "lines": lines,
+                "truncated": older,
+            },
+            "\n".join(lines),
+        )
+        return EXIT_OK
+
+    def fetch(self) -> int:
+        lifecycle, run_id = self.existing()[0], self.options.run
+        return self.follow(lifecycle, run_id, lambda: lifecycle.finish(run_id))
+
+    def cancel(self) -> int:
+        lifecycle, run_id = self.existing()[0], self.options.run
+        return self.follow(lifecycle, run_id, lambda: lifecycle.cancel(run_id))
+
+    def list(self) -> int:
+        records = self.lifecycle(provider=False).ledger.all()
+        if self.options.active:
+            records = [record for record in records if not record.done]
+        rows = [
+            {
+                "run_id": record.run_id,
+                "state": record.state,
+                "workload": record.data.get("workload", {}).get("status"),
+                "reserved_usd": str(record.reserved_usd),
+            }
+            for record in records
+        ]
+        text = "\n".join(f"{r['run_id']}  {r['state']:<14} {r['workload'] or '-'}" for r in rows)
+        self.show({"schema_version": 1, "mode": self.mode, "runs": rows}, text or "no runs")
+        return EXIT_OK
+
+    def reconcile(self) -> int:
+        options = self.options
+        if options.run is None:
+            if options.discard_outputs or options.delete_unlisted:
+                raise InvalidInput("run_required", "name the run to delete")
+            found = self.lifecycle().survey()
+            rows = [
+                f"{row['run_id']}  ledger={row['ledger_state'] or 'unknown'}  "
+                f"job={row['job_exists']}  files={row['files_exist']}"
+                + (
+                    "  (submitted with another configuration)"
+                    if "other_configuration" in row
+                    else ""
+                )
+                for row in found["leftovers"]
+            ]
+            text = "\n".join(clean_text(row) for row in rows)
+            if rows:
+                text += "\n" + _with_options(
+                    "Next: `blueboxctl reconcile RUN` settles one run this ledger knows",
+                    self.config_option,
+                )
+            self.show({"mode": self.mode} | found, text or "nothing left")
+            return EXIT_CLEANUP if rows else EXIT_OK
+        if options.delete_unlisted:
+            self.lifecycle().remove_unlisted(options.run)  # not in the ledger by definition
+            self.show(
+                {
+                    "schema_version": 1,
+                    "mode": self.mode,
+                    "run_id": options.run,
+                    "deleted": True,
+                },
+                "deleted",
+            )
+            return EXIT_OK
+        record = self.existing()[0].reconcile(options.run, discard=options.discard_outputs)
+        if record.state == "voided":
+            self.show_record(record)
+            return EXIT_OK
+        return self.show_run(record)
+
+    def setup(self) -> int:
+        text = setup_text(self.config)
+        self.show({"schema_version": 1, "executed": False, "script": text}, text)
+        return EXIT_OK
+
+
+def main(
+    arguments: list[str] | None = None,
+    factory: ProviderFactory = google,
+    clock: Clock | None = None,
+) -> int:
+    arguments = sys.argv[1:] if arguments is None else arguments
+    as_json = "--json" in arguments
+    mode = _mode(arguments)
+    extra = ""
+    try:
+        options = build_parser().parse_args(arguments)
+        extra = _config_option(options)
+        app = App(options, factory, clock or Clock())
+        code: int = getattr(app, options.command)()
+        return code
+    except BlueBoxError as error:
+        if as_json:
+            body: dict[str, Any] = {"code": error.code, "message": clean_text(error.message)}
+            if isinstance(error, NotSubmitted):
+                body["submitted"] = False
+            if isinstance(error, JobNotCreated | Cancelled):
+                body["job_created"] = False
+            print(json.dumps({"schema_version": 1, "mode": mode, "error": body}, sort_keys=True))
+        else:
+            message = _with_options(clean_text(error.message), extra)
+            print(f"blueboxctl: {error.code}: {message}", file=sys.stderr)
+            if hint := _hint(error):
+                print(f"blueboxctl: {_with_options(hint, extra)}", file=sys.stderr)
+            command = arguments[0] if arguments else None
+            if error.exit_code in _NOTHING_SENT and command in ("plan", "run"):
+                print("blueboxctl: no cloud job was created", file=sys.stderr)
+        return error.exit_code
+    except KeyboardInterrupt:
+        print(
+            "blueboxctl: interrupted. A submitted run may still be active in the cloud; "
+            + _with_options("check `blueboxctl list --active`", extra),
+            file=sys.stderr,
+        )
+        return EXIT_UNCERTAIN
+    except Exception as error:  # the last resort: a type, never a message or traceback
+        text = f"internal error ({type(error).__name__})"
+        if as_json:
+            body = {"code": "internal_error", "message": text}
+            print(json.dumps({"schema_version": 1, "mode": mode, "error": body}, sort_keys=True))
+        print(f"blueboxctl: {text}", file=sys.stderr)
+        if os.environ.get("BLUEBOX_DEBUG"):
+            raise
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

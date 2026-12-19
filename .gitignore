@@ -1,0 +1,30 @@
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+
+# Local state and raw evidence (may hold project or user identifiers)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+.state/
+evidence/raw/
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+out/
