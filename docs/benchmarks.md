@@ -5,6 +5,11 @@
 
 **These runs were made in December 2026, before the tool was renamed to BlueBox.** It was called Evanesce then. The method and the script's calculation are the same, but no benchmark has been repeated with the renamed code.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/same-job-three-computers-dark.png">
+  <img src="images/same-job-three-computers-light.png" alt="Seconds from start to finish. 300 million numbers: cloud with 32 workers 382, MacBook Air 487, Mac mini 190. 60 million numbers: cloud 147, MacBook Air 84, Mac mini 34." width="820">
+</picture>
+
 ## Computers
 
 | | Mini | Air | Cloud |

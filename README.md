@@ -3,11 +3,13 @@
 Run one Python script on short-lived Google Cloud compute. See the estimate first, get the files back, and confirm that nothing is left running. The command is `blueboxctl`.
 
 > **Research preview.** Run only your own, trusted scripts. Read [SECURITY.md](SECURITY.md) first.
+>
+> The live runs described here were made in December 2026, before the tool was renamed to BlueBox. This release was tested offline only; it has not run on Google Cloud yet.
 
-Try it now, with no Google account, no configuration and no cost. You need [uv](https://docs.astral.sh/uv/) and a copy of this repository:
+Try it now, with no Google account, no configuration and no cost:
 
 ```bash
-uv tool install --constraints constraints.txt '.[gcp]'
+brew install pabloturati/tap/blueboxctl
 blueboxctl run example:split --tasks 3 --timeout 1m --dry-run
 blueboxctl run example:split --tasks 3 --timeout 1m --simulate
 ```
@@ -24,6 +26,11 @@ The first two never contact Google or read a Google sign-in. More in [Offline mo
 
 ## What it does
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-a-run-works-dark.png">
+  <img src="docs/images/how-a-run-works-light.png" alt="One run in five steps. On your computer: check and estimate, then upload. On Google Cloud: one Cloud Run job whose tasks run the script in a sandbox, under a time limit that Google enforces. Back on your computer: collect the files, then clean up and confirm." width="820">
+</picture>
+
 1. Checks the request against fixed limits, and refuses before anything is created.
 2. Shows an upper **estimate**. It is not a maximum bill.
 3. Uploads the script and starts one Cloud Run job with a time limit that Google enforces and zero retries.
@@ -32,6 +39,15 @@ The first two never contact Google or read a Google sign-in. More in [Offline mo
 6. Deletes the job and files, then confirms both are gone.
 
 If your laptop sleeps or dies, the compute still ends. Run `blueboxctl fetch RUN` later to collect the result.
+
+### Splitting a job
+
+With `--tasks`, every task gets the same script and is told which slice is its own. The built-in `example:split` adds up a million numbers this way:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/job-cut-into-slices-dark.png">
+  <img src="docs/images/job-cut-into-slices-light.png" alt="The numbers 1 to 12 are dealt out to three workers, each taking every third number. Their sums, 22, 26 and 30, add up to 78." width="820">
+</picture>
 
 ## What it does not do
 
@@ -46,26 +62,37 @@ If your laptop sleeps or dies, the compute still ends. Run `blueboxctl fetch RUN
 | --- | --- |
 | Computer | macOS. Checked on Apple silicon. Linux is untested; Windows does not work (the ledger uses `fcntl`) |
 | Python | 3.12 or later. The tests run on 3.12; the install below was also checked on 3.14 |
-| Installer | [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). uv finds or downloads a suitable Python by itself, so an older system Python is no problem |
+| Installer | [Homebrew](https://brew.sh), or [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). uv finds or downloads a suitable Python by itself, so an older system Python is no problem |
 | For real runs | A Google Cloud project used only for this tool, the `gcloud` CLI to sign in, and access to the Cloud Run sandbox (Preview). The offline modes need none of this |
 
 ## Install
 
 Some commands below end with a `# comment`. A new macOS terminal (zsh) does not accept those until you run `setopt interactive_comments` in it.
 
-From your copy of this repository:
+**With Homebrew:**
+
+```bash
+brew install pabloturati/tap/blueboxctl
+blueboxctl --version
+```
+
+**With uv,** from GitHub:
+
+```bash
+uv tool install --constraints https://raw.githubusercontent.com/pabloturati/blueboxctl/v0.2.0/constraints.txt 'blueboxctl[gcp] @ git+https://github.com/pabloturati/blueboxctl@v0.2.0'
+```
+
+Or from your own copy of this repository:
 
 ```bash
 uv tool install --constraints constraints.txt '.[gcp]'   # puts `blueboxctl` in ~/.local/bin
-blueboxctl --version
-blueboxctl --help
 ```
 
-`[gcp]` adds the Google client libraries. Without it, `plan` and `setup` still work, but `run` stops with `client_missing`. If `blueboxctl` is not found, run `uv tool update-shell` and open a new terminal.
+The Homebrew package includes the Google client libraries. With uv, `[gcp]` adds the Google client libraries. Without it, `plan` and `setup` still work, but `run` stops with `client_missing`. If `blueboxctl` is not found, run `uv tool update-shell` and open a new terminal.
 
 `constraints.txt` holds the exact library versions that were tested. Without it, uv picks the newest compatible ones. No step needs `sudo`.
 
-**To remove everything on your computer:** run `blueboxctl reconcile` first, so that nothing is left in the cloud. (If you never started a run, skip this; it needs a configuration and a sign-in.) Then `uv tool uninstall blueboxctl`, and delete `~/.config/blueboxctl` and `~/.local/state/blueboxctl` (the record of your runs). uv keeps downloaded packages in its own cache, shared with your other uv tools; `uv cache clean` empties it. The cloud project is yours to keep or delete.
+**To remove everything on your computer:** run `blueboxctl reconcile` first, so that nothing is left in the cloud. (If you never started a run, skip this; it needs a configuration and a sign-in.) Then `brew uninstall blueboxctl` or `uv tool uninstall blueboxctl`, and delete `~/.config/blueboxctl` and `~/.local/state/blueboxctl` (the record of your runs). uv keeps downloaded packages in its own cache, shared with your other uv tools; `uv cache clean` empties it. The cloud project is yours to keep or delete.
 
 ## Try it without an account
 
@@ -188,7 +215,17 @@ Measured on one script, one laptop and one region, in December 2026. Medians, fr
 | Same work | Laptop, 1 process | Laptop, all 10 cores | Cloud, 32 tasks | Cloud cost, list price |
 | --- | ---: | ---: | ---: | ---: |
 | Smaller job | 322 s | **84 s** | 147 s | $0.04 |
-| 5 times the numbers | not measured | 487 s | **381 s** (2 runs) | $0.16 |
+| 5 times the numbers | not measured | 487 s | **382 s** (2 runs) | $0.16 |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/same-job-three-computers-dark.png">
+  <img src="docs/images/same-job-three-computers-light.png" alt="Seconds from start to finish. 300 million numbers: cloud with 32 workers 382, MacBook Air 487, Mac mini 190. 60 million numbers: cloud 147, MacBook Air 84, Mac mini 34." width="820">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/where-the-time-goes-dark.png">
+  <img src="docs/images/where-the-time-goes-light.png" alt="Two cloud runs with 32 workers. Larger job, 367 seconds: 62 starting up, 267 computing, 38 for the rest. Smaller job, 147 seconds: 59 starting up, 54 computing, 34 for the rest." width="820">
+</picture>
 
 These are a few runs, not a promise, and a faster local computer beat both. All numbers are in [Benchmarks](docs/benchmarks.md). To repeat them, see `workloads/` and `experiments/local_baseline.py`.
 
