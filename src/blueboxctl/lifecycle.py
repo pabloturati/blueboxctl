@@ -134,6 +134,15 @@ def _holds_exactly(folder: Path, wanted: dict[str, dict[str, Any]]) -> bool:
     return True
 
 
+def _check_writable(target: Path) -> None:
+    """Refuse before anything is sent if the output folder clearly cannot be made later."""
+    parent = target.parent
+    while not parent.exists():
+        parent = parent.parent
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        raise InvalidInput("output_not_writable", f"{target} cannot be created in {parent}")
+
+
 def _flush(folder: Path, *, disk: bool = False) -> None:
     """Make new names in a folder survive a power loss, as far as the file system allows."""
     with contextlib.suppress(OSError):
@@ -397,6 +406,8 @@ class Lifecycle:
         known = self.ledger.find(run_id)
         if (known is None or known.state == "voided") and target.exists():
             raise InvalidInput("output_exists", f"{target} already exists")
+        if known is None or known.state == "voided":
+            _check_writable(target)
         now = self.clock.now()
         record, _ = self.ledger.reserve(
             run_id,
@@ -824,7 +835,7 @@ class Lifecycle:
                 shutil.rmtree(side, ignore_errors=True)  # gone already if it was moved
         except OSError as error:
             reason = error.strerror or type(error).__name__
-            return 0, [f"the outputs cannot be saved on this disk: {reason}"]
+            return 0, [f"the outputs cannot be saved in {target.parent}: {reason}"]
         return len(wanted), []
 
     def _fill(self, side: Path, record: Record, wanted: dict[str, dict[str, Any]]) -> list[str]:

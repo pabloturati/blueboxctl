@@ -23,8 +23,8 @@ from blueboxctl import cli
 from blueboxctl.config import Config
 from blueboxctl.errors import InvalidInput
 from blueboxctl.ledger import Ledger
-from blueboxctl.provider import Provider
-from blueboxctl.simulator.cloud import box_of, remove_boxes
+from blueboxctl.provider import JobSpec, Provider, execution_name, job_name
+from blueboxctl.simulator.cloud import FakeCloud, box_of, remove_boxes
 from blueboxctl.simulator.sandbox import kill_seen, process_tree, started
 
 SENTINEL = "SENTINEL-not-a-real-secret"
@@ -366,6 +366,8 @@ def test_a_killed_simulator_is_settled_by_the_next_command(user: User) -> None:
             break
         time.sleep(0.1)
     mark = str(user.state / "simulated")
+    log = next((user.state / "simulated/cloud/executions").glob("*.log"))
+    reader = subprocess.Popen(["tail", "-f", str(log)], stdout=subprocess.DEVNULL)
     players = [pid for pid in process_tree(naming=mark) if "simulator.cloud" in command_of(pid)]
     assert len(players) == 1
     os.kill(players[0], signal.SIGKILL)
@@ -373,6 +375,9 @@ def test_a_killed_simulator_is_settled_by_the_next_command(user: User) -> None:
     assert (code, data["state"]) == (10, "closed")
     assert data["cleanup"]["status"] == "verified"
     assert user.left_in_the_cloud() == []
+    assert reader.poll() is None, "only the run's own processes are ended"
+    reader.kill()
+    reader.wait()
     assert [pid for pid in process_tree(naming=mark) if command_of(pid)] == []
 
 
@@ -422,3 +427,46 @@ def test_cleanup_stays_inside_the_private_folder(tmp_path: Path) -> None:
     assert remove_boxes(record)
     assert list(record.parent.iterdir()) == []
     assert (outside / "inner").stat().st_mode & 0o777 == 0o500
+
+
+def test_a_command_that_dies_while_starting_leaves_nothing_stuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The records exist, the lock was released, and no player was ever started."""
+
+    def killed(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    cloud = FakeCloud(tmp_path, mode="spawn", tidy=True)
+    name = job_name("sim1")
+    spec = JobSpec(name, {}, "", "", 1, 512, 1, 60, "", "runs/sim1/", 1, 1)
+    monkeypatch.setattr("blueboxctl.simulator.cloud.subprocess.Popen", killed)
+    with pytest.raises(KeyboardInterrupt):
+        cloud.create_job(spec)
+    monkeypatch.undo()
+    seen = cloud.get_execution(name, execution_name("sim1"))
+    assert seen is not None
+    assert seen.state == "failed"
+
+
+def test_a_relative_state_folder_works(user: User) -> None:
+    user.env["BLUEBOX_STATE"] = "st"
+    assert user.simulate("split", "--timeout", "1m")[0] == 0
+
+
+def test_an_older_ledger_gets_the_mode_of_its_runs(user: User) -> None:
+    plant_a_real_setup(user)
+    ledger = Ledger(user.state)
+    ledger.db.execute("DELETE FROM meta WHERE name = 'mode'")
+    ledger.db.execute("INSERT INTO runs VALUES ('r1', 'x', 'closed', 0, '2026-01-01', 0, '{}')")
+    ledger.db.close()
+    (user.state / "simulated").symlink_to(user.state)
+    assert user.json("list", "--simulate")[1]["error"]["code"] == "wrong_state_folder"
+    assert user.json("list")[0] == 0
+
+
+def test_an_output_folder_that_cannot_be_made_is_refused_first(user: User) -> None:
+    (user.work / "file").touch()
+    code, data = user.simulate("split", "--out", "file/result")
+    assert (code, data["error"]["code"]) == (2, "output_not_writable")
+    assert user.json("list", "--simulate")[1]["runs"] == []

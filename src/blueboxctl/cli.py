@@ -583,7 +583,7 @@ class App:
         self.state = _home("BLUEBOX_STATE", ".local/state/blueboxctl")
         if self.simulated:
             # A ledger, a budget and a "cloud" of its own. The real factory is dropped here.
-            self.state /= "simulated"
+            self.state = (self.state / "simulated").resolve()
             factory = self.simulator
         self.factory = factory
         self.clock = clock

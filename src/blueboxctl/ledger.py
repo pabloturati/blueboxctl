@@ -76,7 +76,10 @@ class Ledger:
             db.execute(
                 "INSERT OR IGNORE INTO meta VALUES ('install_id', ?)", (secrets.token_hex(6),)
             )
-            db.execute("INSERT OR IGNORE INTO meta VALUES ('mode', ?)", (mode,))
+            # A ledger without a mode, from an older version: its runs tell.
+            row = db.execute("SELECT run_id FROM runs LIMIT 1").fetchone()
+            own = mode if row is None else "simulated" if row[0].startswith("sim") else "live"
+            db.execute("INSERT OR IGNORE INTO meta VALUES ('mode', ?)", (own,))
             (found,) = db.execute("SELECT value FROM meta WHERE name = 'mode'").fetchone()
         if found != mode:
             raise InvalidInput("wrong_state_folder", f"{folder} holds the records of {found} runs")

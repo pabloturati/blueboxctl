@@ -189,7 +189,7 @@ def test_a_full_disk_holds_the_run_and_leaves_no_side_folder(
         held = bench.lifecycle().finish(record.run_id)
     assert (held.state, exit_code(held)) == ("held", 20)
     assert held.data["outputs"]["problems"] == [
-        "the outputs cannot be saved on this disk: No space left on device"
+        f"the outputs cannot be saved in {bench.out().parent}: No space left on device"
     ]
     assert list(bench.folder.glob(".bluebox-partial-*")) == []
     assert bench.leftovers() > 0

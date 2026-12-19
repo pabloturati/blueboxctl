@@ -46,7 +46,7 @@ If your laptop sleeps or dies, the compute still ends. Run `blueboxctl fetch RUN
 | --- | --- |
 | Computer | macOS. Checked on Apple silicon. Linux is untested; Windows does not work (the ledger uses `fcntl`) |
 | Python | 3.12 or later. The tests run on 3.12; the install below was also checked on 3.14 |
-| Installer | [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). uv can also provide Python |
+| Installer | [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). uv finds or downloads a suitable Python by itself, so an older system Python is no problem |
 | For real runs | A Google Cloud project used only for this tool, the `gcloud` CLI to sign in, and access to the Cloud Run sandbox (Preview). The offline modes need none of this |
 
 ## Install
@@ -65,7 +65,7 @@ blueboxctl --help
 
 `constraints.txt` holds the exact library versions that were tested. Without it, uv picks the newest compatible ones. No step needs `sudo`.
 
-**To remove everything on your computer:** run `blueboxctl reconcile` first, so that nothing is left in the cloud. (If you never started a run, skip this; it needs a configuration and a sign-in.) Then `uv tool uninstall blueboxctl`, and delete `~/.config/blueboxctl` and `~/.local/state/blueboxctl` (the record of your runs). The cloud project is yours to keep or delete.
+**To remove everything on your computer:** run `blueboxctl reconcile` first, so that nothing is left in the cloud. (If you never started a run, skip this; it needs a configuration and a sign-in.) Then `uv tool uninstall blueboxctl`, and delete `~/.config/blueboxctl` and `~/.local/state/blueboxctl` (the record of your runs). uv keeps downloaded packages in its own cache, shared with your other uv tools; `uv cache clean` empties it. The cloud project is yours to keep or delete.
 
 ## Try it without an account
 
@@ -89,8 +89,10 @@ Start one in the background, cancel it, and check that nothing is left:
 ```bash
 blueboxctl run example:slow --simulate --detach    # prints the RUN name, such as sim0123456789ab
 blueboxctl cancel RUN --simulate                   # exit 12
-blueboxctl reconcile --simulate                    # nothing left
+blueboxctl reconcile --simulate                    # "nothing left", exit 0 (exit 30 if a run is still open)
 ```
+
+`status`, `logs`, `fetch` and `list` work the same way. **Add `--simulate` to every command about a simulated run.**
 
 **Your own script** needs one more option, because the simulator runs it as a normal program, as you, with **no isolation**:
 

@@ -31,9 +31,8 @@ from ..provider import (
     JobView,
     ObjectView,
     TaskView,
-    job_name,
 )
-from .sandbox import kill_tree
+from .sandbox import kill_seen, kill_tree, started
 
 HERE = __package__ or "blueboxctl.simulator"
 
@@ -118,14 +117,12 @@ class FakeCloud:
         return self._call("get_job", lambda: self._view(path) if path.exists() else None)
 
     def create_job(self, spec: JobSpec) -> None:
-        def action() -> None:
-            path = self._job(spec.name)
-            if path.exists():
-                raise AlreadyExists("already_exists", "AlreadyExists")
-            save(path, {"name": spec.name, "labels": spec.labels})
+        name = f"{spec.name}-{EXECUTION_TOKEN}"
+
+        def records() -> dict[str, Any]:
+            save(self._job(spec.name), {"name": spec.name, "labels": spec.labels})
             with (self.root / "started.log").open("a") as log:
                 log.write(spec.name + "\n")
-            name = f"{spec.name}-{EXECUTION_TOKEN}"
             save(self._execution(name), {"state": "pending", "created": self.now()})
             plan = {
                 "execution": str(self._execution(name)),
@@ -136,23 +133,29 @@ class FakeCloud:
                 "tidy": self.tidy,
             }
             override = self.root / "timing.json"  # tests shorten the provider's limits
-            if override.exists():
-                plan |= json.loads(override.read_text())
+            return plan | (json.loads(override.read_text()) if override.exists() else {})
+
+        def action() -> None:
+            if self._job(spec.name).exists():
+                raise AlreadyExists("already_exists", "AlreadyExists")
             if self.mode == "inline":
-                play_provider(plan)
-            elif self.mode == "spawn":
+                play_provider(records())
+            elif self.mode == "manual":
+                records()
+            else:
                 # The player keeps this lock for as long as it lives. Who can take it knows that
-                # the player is gone, also after a restart of the computer.
+                # the player is gone, also after a restart of the computer. It is taken before
+                # the records exist, so nobody can see a run without it.
                 with self._lock_file(name).open("w") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     subprocess.Popen(
-                        [sys.executable, "-I", "-m", f"{HERE}.cloud", json.dumps(plan)],
+                        [sys.executable, "-I", "-m", f"{HERE}.cloud", json.dumps(records())],
                         env=clean_environment(),  # nothing of the caller's is passed on
+                        pass_fds=[lock.fileno()],
                         start_new_session=True,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        pass_fds=[lock.fileno()],
                     )
 
         self._call("create_job", action)
@@ -181,8 +184,11 @@ class FakeCloud:
                 return  # alive
             state = json.loads(record.read_text())  # read again: it may just have finished
             if state["state"] in ("pending", "running"):
-                kill_tree(naming=f"{self.root}/objects/runs/{run_of(execution)}/")
-                kill_tree(naming=box_of(record, ""))
+                kill_seen(state.get("containers", {}))
+                for box in boxes(record):
+                    for session in box.glob("sessions/*"):
+                        with contextlib.suppress(OSError, ValueError):
+                            kill_seen(json.loads(session.read_text()).get("seen", {}))
                 now = time.time()
                 state |= {"state": "failed", "completed": now, "message": "simulator stopped"}
                 save(record, {"started": now} | state)
@@ -300,13 +306,19 @@ def play_provider(plan: dict[str, Any]) -> None:
                 subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True),
                 time.time(),
             )
+        # With its start time, a number names one process for good. See _settle_lost.
+        times = started()
+        pids = [process.pid for process, _ in running.values()]
+        state["containers"] = {str(pid): times[pid] for pid in pids if pid in times}
+        save(record, state)
+        began_at = time.monotonic()  # stands still while the computer sleeps
         tasks: dict[int, list[Any]] = {}
         signalled: float | None = None
         while len(tasks) < len(running):
             for index, (process, began) in running.items():
                 if index not in tasks and process.poll() is not None:
                     tasks[index] = [index, began, time.time(), process.returncode, 0]
-            elapsed = time.time() - state["started"]
+            elapsed = time.monotonic() - began_at
             if signalled is None and (elapsed >= plan["timeout"] or cancel.exists()):
                 signalled = time.time()
                 for process, _ in running.values():
@@ -329,19 +341,20 @@ def box_of(record: Path, index: int | str) -> str:
     return str(record.with_name(f"{record.stem}.box-{index}"))
 
 
-def run_of(execution: str) -> str:
-    return execution.removeprefix(job_name("")).removesuffix(f"-{EXECUTION_TOKEN}")
+def boxes(record: Path) -> list[Path]:
+    return [path for path in record.parent.iterdir() if str(path).startswith(box_of(record, ""))]
 
 
 def remove_boxes(record: Path) -> bool:
     """Delete the private folders of one execution. False if something is left."""
-    boxes = [path for path in record.parent.iterdir() if str(path).startswith(box_of(record, ""))]
-    for box in boxes:
+    found = boxes(record)
+    for box in found:
         if box.is_symlink():  # a script can do that; never follow it
             box.unlink()
             continue
         # Read-only copies and the script's own folders may have no write bits.
-        box.chmod(0o700)
+        with contextlib.suppress(OSError):
+            box.chmod(0o700)
         for folder, names, _ in os.walk(box):
             for name in names:
                 path = Path(folder, name)
@@ -349,7 +362,7 @@ def remove_boxes(record: Path) -> bool:
                     with contextlib.suppress(OSError):
                         path.chmod(0o700)
         shutil.rmtree(box, ignore_errors=True)
-    return not any(box.exists() for box in boxes)
+    return not any(box.exists() for box in found)
 
 
 def end_container(process: subprocess.Popen[bytes]) -> None:
