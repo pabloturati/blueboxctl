@@ -17,7 +17,7 @@ Two ways to use BlueBox without an account, a sign-in, a configuration or any co
 | Part | In the simulator |
 | --- | --- |
 | Your script | **Really runs**, once per task, as a local process. A result is a real result of the script on your computer |
-| Tasks, time limits, cancelling, exit codes, outputs | Real processes, really stopped, really checked. A background process that your script detaches is missed if the script ends within about a second after that |
+| Tasks, time limits, cancelling, exit codes, outputs | Real processes, really stopped, really checked. A background process that your script detaches can be missed. It then keeps running after the run and its time limit, and the report does not show it |
 | The estimate | The same calculation as a live run. Nothing is charged |
 | Google Cloud: jobs, storage, logs | Local files that follow the documented behavior, as the project understands it |
 | Start-up time, speed, CPU type, billing | **Not modeled.** Never read a simulated time as a cloud time |

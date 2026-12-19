@@ -7,13 +7,16 @@ planted credential file.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,6 +27,7 @@ from blueboxctl.config import Config
 from blueboxctl.errors import InvalidInput
 from blueboxctl.ledger import Ledger
 from blueboxctl.provider import JobSpec, Provider, execution_name, job_name
+from blueboxctl.simulator import cloud as cloud_module
 from blueboxctl.simulator.cloud import FakeCloud, box_of, remove_boxes
 from blueboxctl.simulator.sandbox import kill_seen, process_tree, started
 
@@ -358,7 +362,10 @@ def trusted(user: User, script: str, *arguments: str) -> tuple[int, dict[str, An
     return user.json("run", "task.py", "--simulate", "--trust-script", *arguments)
 
 
-def test_a_killed_simulator_is_settled_by_the_next_command(user: User) -> None:
+@pytest.mark.parametrize("folder", ["state", "caf\u00e9"])
+def test_a_killed_simulator_is_settled_by_the_next_command(user: User, folder: str) -> None:
+    user.state = user.home / folder
+    user.env["BLUEBOX_STATE"] = str(user.state)
     code, data = user.simulate("slow", "--detach", "--timeout", "1m")
     run_id = data["run_id"]
     for _ in range(100):
@@ -366,9 +373,12 @@ def test_a_killed_simulator_is_settled_by_the_next_command(user: User) -> None:
             break
         time.sleep(0.1)
     mark = str(user.state / "simulated")
-    log = next((user.state / "simulated/cloud/executions").glob("*.log"))
-    reader = subprocess.Popen(["tail", "-f", str(log)], stdout=subprocess.DEVNULL)
-    players = [pid for pid in process_tree(naming=mark) if "simulator.cloud" in command_of(pid)]
+    # Its command line holds the run's own path, but it is not part of the run.
+    runner = user.state / f"simulated/cloud/objects/runs/{run_id}/in/runner.py"
+    reader = subprocess.Popen(["tail", "-f", str(runner)], stdout=subprocess.DEVNULL)
+    own = process_tree(naming=f'"execution": {json.dumps(mark)[:-1]}')
+    players = [pid for pid in own if "simulator.cloud" in command_of(pid)]
+    assert len(own) >= 4, "the player, and its container, sandbox and script"
     assert len(players) == 1
     os.kill(players[0], signal.SIGKILL)
     code, data = user.json("fetch", run_id, "--simulate")
@@ -378,7 +388,7 @@ def test_a_killed_simulator_is_settled_by_the_next_command(user: User) -> None:
     assert reader.poll() is None, "only the run's own processes are ended"
     reader.kill()
     reader.wait()
-    assert [pid for pid in process_tree(naming=mark) if command_of(pid)] == []
+    assert [pid for pid in own if command_of(pid)] == []
 
 
 def command_of(pid: int) -> str:
@@ -470,3 +480,61 @@ def test_an_output_folder_that_cannot_be_made_is_refused_first(user: User) -> No
     code, data = user.simulate("split", "--out", "file/result")
     assert (code, data["error"]["code"]) == (2, "output_not_writable")
     assert user.json("list", "--simulate")[1]["runs"] == []
+
+
+def test_no_record_of_a_run_is_visible_before_its_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Stop(Exception):
+        pass
+
+    def stopped(*args: object, **kwargs: object) -> None:
+        raise Stop
+
+    saved: list[str] = []
+    real = cloud_module.save
+
+    def checked(path: Path, value: dict[str, Any]) -> None:
+        lock = next((tmp_path / "executions").glob("*.lock"))
+        with lock.open() as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        saved.append(path.parent.name)
+        real(path, value)
+
+    monkeypatch.setattr(cloud_module, "save", checked)
+    monkeypatch.setattr(cloud_module.subprocess, "Popen", stopped)
+    spec = JobSpec(job_name("sim1"), {}, "", "", 1, 512, 1, 60, "", "runs/sim1/", 1, 1)
+    with pytest.raises(Stop):
+        FakeCloud(tmp_path, mode="spawn").create_job(spec)
+    assert saved == ["executions", "jobs"], "a job alone could never be settled"
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="needs a file that resists deletion")
+def test_a_folder_that_cannot_be_deleted_is_reported(tmp_path: Path) -> None:
+    record = tmp_path / "job-x1.json"
+    box = Path(box_of(record, 0))
+    box.mkdir()
+    os.chflags(box, stat.UF_IMMUTABLE)
+    try:
+        assert not remove_boxes(record)
+    finally:
+        os.chflags(box, 0)
+    assert remove_boxes(record)
+
+
+def test_a_jump_of_the_clock_is_not_a_timeout(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As after a sleep of the computer: an hour passes on the wall, not in the run."""
+    looks: list[float] = []
+
+    def wall() -> float:
+        looks.append(time.time())
+        return looks[-1] + (3600 if len(looks) > 1 else 0)
+
+    clock = SimpleNamespace(time=wall, monotonic=time.monotonic, sleep=time.sleep)
+    monkeypatch.setattr(cloud_module, "time", clock)
+    run_id = bench.lifecycle().submit(bench.request(), bench.out()).run_id
+    seen = bench.cloud.get_execution(job_name(run_id), execution_name(run_id))
+    assert seen is not None
+    assert seen.state == "succeeded"

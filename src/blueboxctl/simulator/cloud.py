@@ -120,10 +120,11 @@ class FakeCloud:
         name = f"{spec.name}-{EXECUTION_TOKEN}"
 
         def records() -> dict[str, Any]:
+            # The job comes last: a job without an execution could never be settled.
+            save(self._execution(name), {"state": "pending", "created": self.now()})
             save(self._job(spec.name), {"name": spec.name, "labels": spec.labels})
             with (self.root / "started.log").open("a") as log:
                 log.write(spec.name + "\n")
-            save(self._execution(name), {"state": "pending", "created": self.now()})
             plan = {
                 "execution": str(self._execution(name)),
                 "folder": str(self.root / "objects" / spec.prefix),

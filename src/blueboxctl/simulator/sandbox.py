@@ -142,7 +142,7 @@ class Launcher:
             start_new_session=True,
         )
         # Note every process the script starts, so that one it leaves behind can be ended too.
-        # One that detaches itself between two looks is missed.
+        # One that has detached itself before a look sees it under its parent is missed.
         seen: dict[str, str] = {}
         delay = 0.1
         while True:
