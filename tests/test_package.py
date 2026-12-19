@@ -15,6 +15,7 @@ ALLOWED = {
     "LICENSE",
     "NOTICE",
     "benchmarks",
+    "docs/authentication.md",
     "docs/benchmarks.md",
     "docs/offline-modes.md",
     "docs/provider-assumptions.md",

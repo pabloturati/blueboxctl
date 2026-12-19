@@ -35,7 +35,7 @@ One trusted person runs **their own** Python script, from their own computer, in
 ```
  your computer                     Google Cloud project (dedicated)
  ┌───────────────────┐  upload    ┌──────────────────────────────────────────┐
- │ blueboxctl          │──────────▶ │ private bucket   runs/<run>/in, out       │
+ │ blueboxctl        │──────────▶ │ private bucket   runs/<run>/in, out       │
  │ config, ledger    │  create    │                      ▲ mounted            │
  │ your Google login │──────────▶ │ Cloud Run job: OUTER RUNNER (trusted)     │
  │                   │            │   worker identity, bucket, time limit     │

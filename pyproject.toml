@@ -41,6 +41,7 @@ only-include = [
   "experiments/local_baseline.py",
   "experiments/native",
   "benchmarks",
+  "docs/authentication.md",
   "docs/benchmarks.md",
   "docs/offline-modes.md",
   "docs/provider-assumptions.md",

@@ -138,7 +138,7 @@ Do this once per project. It is the only part that needs project owner rights.
 3. **The resources.** `blueboxctl setup --print` prints the `gcloud` commands for the services, a private bucket with no soft delete, no object versioning and a 2-day expiry, two identities without keys, and their permissions. **It never runs them.** Save them to a file (`blueboxctl setup --print > setup.sh`), read each one, replace `YOUR_ACCOUNT`, and run the file yourself with `bash -e setup.sh`. `-e` stops at the first error.
 4. **Budgets.** In the console, under Billing > Budgets, create a spend cap budget for the project's Cloud Run use and an alert budget for the whole project (step 7 of the printed setup). A spend cap is not instant and does not cover Cloud Storage.
 5. **The sandbox (Preview).** The script runs in a Cloud Run sandbox, which is a Preview feature. Not every account or region may have it, and you may need to accept Preview terms or turn it on in the console. If it is not available, runs end with `sandbox_failed` and the script never runs.
-6. **Sign in.** The tool uses your Application Default Credentials: `gcloud auth application-default login`. With `submitter_identity` set, it acts as that narrow identity through short-lived credentials. Without it, the tool acts with **all the rights of your own sign-in**, and warns. No key files are used. To sign out later: `gcloud auth application-default revoke`.
+6. **Sign in.** Run `gcloud auth application-default login`. The tool uses this sign-in (your Application Default Credentials). It is **separate from your everyday `gcloud auth login`**, which `blueboxctl` does not use. With `submitter_identity` set, it acts as that narrow identity through short-lived credentials. Without it, the tool acts with **all the rights of your own sign-in**, and warns. No key files are used. To sign out later: `gcloud auth application-default revoke`. That **also signs out other programs** on your computer that use the same sign-in. Diagram and examples: [How BlueBox signs in](docs/authentication.md).
 
 ## Each run
 
@@ -310,6 +310,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 | | |
 | --- | --- |
 | [SECURITY.md](SECURITY.md) | Supported use, limits, how to stop and clean up |
+| [How BlueBox signs in](docs/authentication.md) | Which identity does what, with a diagram and examples |
 | [Offline modes](docs/offline-modes.md) | What the dry run and the simulator do, and do not do |
 | [Benchmarks](docs/benchmarks.md) | All measured times, with the data in `benchmarks/` |
 | [Threat model](docs/threat-model.md) | What is protected, by whom, and what was not checked |

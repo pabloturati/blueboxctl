@@ -15,7 +15,7 @@ What it protects, and where that stops: [docs/threat-model.md](docs/threat-model
 
 - **It does not cap your bill.** Limits work on estimates, per computer. Set a budget and a spend cap in Google Cloud as well; those are not instant either.
 - **The sandbox is a Google Preview feature.** It passed one set of ordinary checks. That is not proof against an attacker.
-- **Without `submitter_identity` in the configuration,** the tool acts with all the rights of your own Google sign-in. It warns about this.
+- **Without `submitter_identity` in the configuration,** the tool acts with all the rights of your own Google sign-in. It warns about this. See [How BlueBox signs in](docs/authentication.md).
 - **`--simulate` isolates nothing.** With `--trust-script`, your script runs as a normal program on your computer, as you. It gets a clean environment and a time limit, but it can read your files and use the network.
 - **Zero retries is not a strict promise** that a task can never run twice.
 
