@@ -154,6 +154,7 @@ blueboxctl logs RUN
 blueboxctl cancel RUN                       # stop, then collect and clean up
 blueboxctl list --active                    # runs that are not finished
 blueboxctl reconcile                        # report anything this tool left in the project
+blueboxctl budget                           # limits and today's total; reads the ledger only
 ```
 
 Outputs land in `out/RUN/task-N/` unless you pass `--out DIR`. Only you can read them. A folder named `.bluebox-partial-*` is left from a command that was killed, and can be deleted. The text report says whether the compute **may still be active**, and ends with the next command to run, if there is one. Add `--json` to any command for one JSON document on standard output instead; see [JSON output](#json-output).
@@ -199,6 +200,18 @@ The 2-day rule is part of the [one-time setup](#one-time-owner-setup). A bucket 
 - `--max-estimated-cost USD` is a **refusal threshold**: the run is refused before anything is created if the estimate is above it. It does not cap the bill, and it can only lower the per-run limit. The configuration's `[policy]` sets the per-run and daily limits.
 - **Billing data arrives hours later** (2 to 4 hours in the study). The tool never shows billed cost; `Usage` is derived from provider times and is not a bill.
 - The packaged prices are dated 2026-12-18. After 30 days, `plan` and `run` refuse with `price_stale` (exit 4) until `src/blueboxctl/prices.json` is checked and updated.
+- `blueboxctl budget` shows the limits, today's reserved total (UTC), what is left, the number of active runs and the price table's dates. It reads the ledger only: it signs in nowhere, writes nothing and creates no ledger.
+
+### The ledger, and strict state
+
+The daily total and the active runs are counted in a local ledger, in `$BLUEBOX_STATE` or `~/.local/state/blueboxctl`. By default the first command creates it. A new ledger starts from zero, so a different `BLUEBOX_STATE` would also be a new daily budget.
+
+To make that a refusal instead, turn on strict state, with `strict_state = true` in the configuration or `BLUEBOX_STRICT_STATE=1`. The variable can turn it on, never off. Then every live command, `plan` included, refuses with exit 2:
+
+- `ledger_missing` if the state folder has no ledger that was set up before. Nothing is created, not even the folder.
+- `state_path_relative` if `BLUEBOX_STATE` is a relative path, which would depend on the folder the command starts in.
+
+Create the ledger once, on purpose, with `blueboxctl init`. It refuses a relative path, and it is safe to repeat: it reports whether it created the ledger and the install ID. Simulated runs are never strict. Older versions of `blueboxctl` refuse a configuration with `strict_state`.
 
 ### Fixed limits
 
@@ -341,6 +354,8 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 
 `access` says what the script was allowed to reach: `network` is `none` or `internet`, and `secrets` lists the names of the secrets it was given, never their values (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none` and `[]`, which was true then. `plan --json` has the same field.
+
+`budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version` and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created` and `install_id`.
 
 ## Writing a script
 
