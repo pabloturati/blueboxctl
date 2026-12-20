@@ -53,6 +53,12 @@ _KEY = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _DURATION = re.compile(r"([0-9]{1,9})(s|m|h)")
 _MEMORY = re.compile(r"([0-9]{1,9})(Mi|Gi)")
 
+# Opt-in access for the workload. Both are off unless the configuration turns them on.
+# "none" is the sandbox's default: no outbound traffic at all. "internet" lets the script
+# open connections; the runner still refuses to start it if the metadata server or the
+# Google API address answers. See docs/threat-model.md.
+NETWORKS = ("none", "internet")
+
 
 @dataclass(frozen=True)
 class Policy:
@@ -93,6 +99,13 @@ _POLICY_CEILING: dict[str, int | Decimal] = {
 
 
 @dataclass(frozen=True)
+class Workload:
+    """What the script may reach beyond its own files. The defaults reach nothing."""
+
+    network: str = "none"
+
+
+@dataclass(frozen=True)
 class Config:
     project: str
     region: str
@@ -101,6 +114,7 @@ class Config:
     image: str
     submitter_identity: str | None = None
     policy: Policy = Policy()
+    workload: Workload = Workload()
     simulated: bool = False  # never read from a file; see simulator/__init__.py
 
 
@@ -155,9 +169,23 @@ def _policy(raw: Any) -> Policy:
     return policy
 
 
+def _workload(raw: Any) -> Workload:
+    """The owner's opt-in access for the script. Every key is refused unless known."""
+    if not isinstance(raw, dict):
+        raise InvalidInput("config_invalid", "[workload] must be a table")
+    if unknown := sorted(set(raw) - {"network"}):
+        raise InvalidInput("config_unknown_key", f"unknown workload key: {', '.join(unknown)}")
+    network = raw.get("network", "none")
+    if network not in NETWORKS:
+        raise InvalidInput(
+            "config_invalid", f"workload network must be one of: {', '.join(NETWORKS)}"
+        )
+    return Workload(network=network)
+
+
 def parse_config(raw: dict[str, Any]) -> Config:
     required = {"project", "region", "bucket", "worker_identity", "image"}
-    known = required | {"schema_version", "submitter_identity", "policy"}
+    known = required | {"schema_version", "submitter_identity", "policy", "workload"}
     if unknown := sorted(set(raw) - known):
         raise InvalidInput("config_unknown_key", f"unknown config key: {', '.join(unknown)}")
     if not _is_int(raw.get("schema_version")) or raw["schema_version"] != 1:
@@ -179,7 +207,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
             hint = " (pin it by digest: name:tag@sha256:...)" if key == "image" else ""
             raise InvalidInput("config_invalid", f"{key} is not valid{hint}")
     return Config(
-        **{key: raw[key] for key in patterns if key in raw}, policy=_policy(raw.get("policy", {}))
+        **{key: raw[key] for key in patterns if key in raw},
+        policy=_policy(raw.get("policy", {})),
+        workload=_workload(raw.get("workload", {})),
     )
 
 
@@ -255,6 +285,7 @@ class Request:
     cost_limit: Decimal
     # Test-only: the runner stops enforcing its own limit, so the provider must.
     provider_stop_test: bool = False
+    network: str = "none"  # from the configuration's [workload], never from the request
 
     @property
     def provider_timeout_s(self) -> int:
@@ -287,6 +318,10 @@ class Request:
             "max_output_bytes": self.max_output_bytes,
             "provider_stop_test": self.provider_stop_test,
         }
+        # Only when it is not the default, so that the hash of every earlier kind of request
+        # stays exactly what it was.
+        if self.network != "none":
+            identity["network"] = self.network
         text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(text.encode()).hexdigest()
 
@@ -401,6 +436,7 @@ def build_request(
         key=key,
         cost_limit=cost_limit,
         provider_stop_test=provider_stop_test,
+        network=config.workload.network,
     )
     check_totals(policy, request)
     needed = request.input_volume_mib + request.work_volume_mib + SCRIPT_MEMORY_MIB

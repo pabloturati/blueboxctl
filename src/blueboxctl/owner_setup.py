@@ -80,8 +80,15 @@ gcloud iam service-accounts add-iam-policy-binding "$SUBMITTER" --project="$PROJ
 """
 
 
+_NETWORK = """
+# The configuration's [workload] lets scripts reach the internet (network = "internet").
+# That needs no permission here. The sandbox's network isolation is off for those runs;
+# the runner still refuses to start a script that can reach the metadata server.
+"""
+
+
 def setup_text(config: Config) -> str:
-    return _TEMPLATE.format(
+    text = _TEMPLATE.format(
         project=config.project,
         region=config.region,
         bucket=config.bucket,
@@ -90,3 +97,6 @@ def setup_text(config: Config) -> str:
         submitter=config.submitter_identity
         or f"bluebox-submitter@{config.project}.iam.gserviceaccount.com",
     )
+    if config.workload.network != "none":
+        text += _NETWORK
+    return text

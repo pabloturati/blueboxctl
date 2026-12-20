@@ -132,6 +132,7 @@ class FakeCloud:
                 "timeout": spec.provider_timeout_s,
                 "grace": 10,
                 "tidy": self.tidy,
+                "network": spec.network,
             }
             override = self.root / "timing.json"  # tests shorten the provider's limits
             return plan | (json.loads(override.read_text()) if override.exists() else {})
@@ -303,6 +304,8 @@ def play_provider(plan: dict[str, Any]) -> None:
                 str(folder / "in"),
                 str(folder / "out"),
             ]
+            if plan.get("network", "none") != "none":  # as the job's command line says
+                command += ["--network", plan["network"]]
             running[index] = (
                 subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True),
                 time.time(),

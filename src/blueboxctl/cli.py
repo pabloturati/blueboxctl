@@ -278,6 +278,8 @@ _WARNINGS = {
     "with all rights of your own Google sign-in",
     "start_spread_above_60_s": "the tasks did not start together (waves or slow starts)",
     "overlap_below_task_count": "some tasks started only after others had ended",
+    "workload_network_internet": "the configuration lets the script reach the internet: the "
+    "sandbox's network isolation is off, and that traffic is not bounded by the estimate",
 }
 _EXAMPLE_CONFIG = "example_configuration"
 _WARNINGS[_EXAMPLE_CONFIG] = (
@@ -464,6 +466,8 @@ def _human(record: Record, options: str = "") -> str:
         f"Run         {record.run_id} ({record.state})",
         f"Compute     {_compute_line(record)}",
     ]
+    if line := _access_line(data["access"]):
+        lines.append(line)
     if data["estimate"]:
         lines.append(
             f"Estimate    ${data['estimate']['total_usd']} upper estimate "
@@ -506,6 +510,13 @@ def _human(record: Record, options: str = "") -> str:
     return "\n".join(lines)
 
 
+def _access_line(access: dict[str, Any]) -> str | None:
+    """Only for a run that may reach more than its own files."""
+    if access.get("network", "none") == "none":
+        return None
+    return f"Access      network: {access['network']} (from the configuration's [workload])"
+
+
 def _identity(config: Config) -> str:
     return config.submitter_identity or "your own Google sign-in (no submitter_identity is set)"
 
@@ -524,6 +535,7 @@ def _human_plan(plan: dict[str, Any], config: Config, request: Request, today: d
             "DRY RUN     checks and estimate only; sign-in, permissions and quota are not checked",
             f"Project     {plan['project']} ({plan['region']})",
             f"Acts as     {_identity(config)}",
+            *filter(None, [_access_line(plan["access"])]),
             f"Uploads     {names}",
             f"Size        {tasks} task{'s' if tasks > 1 else ''} x {plan['cpu']} vCPU, "
             f"{plan['memory_mib']} MiB",
@@ -569,7 +581,7 @@ _ANY_AGE = 36_500
 def _example_config(config: Config = simulator.CONFIG, *, simulated: bool) -> Config:
     """Made-up names. Old prices are fine here, because nothing can be billed."""
     policy = replace(config.policy, price_max_age_days=_ANY_AGE)
-    return replace(simulator.CONFIG, policy=policy, simulated=simulated)
+    return replace(simulator.CONFIG, policy=policy, workload=config.workload, simulated=simulated)
 
 
 class App:
@@ -621,7 +633,8 @@ class App:
     def choose_config(self) -> Config:
         options = self.options
         if self.simulated:
-            # Only the limits are taken from a file, and only from one that was named.
+            # Only the limits and the [workload] settings are taken from a file, and only from
+            # one that was named.
             named = load_config(options.config) if options.config else simulator.CONFIG
             return _example_config(named, simulated=True)
         path = options.config or _default_config()
@@ -739,6 +752,9 @@ class App:
             print(f"blueboxctl: acting as {_identity(self.config)}", file=sys.stderr)
         if not self.config.submitter_identity:
             print(f"blueboxctl: warning: {_WARNINGS['no_submitter_identity']}", file=sys.stderr)
+        if request.network != "none":
+            text = _WARNINGS["workload_network_internet"]
+            print(f"blueboxctl: warning: {text}", file=sys.stderr)
         try:
             record = lifecycle.submit(request, self.options.out)
         except (Uncertain, ProviderError) as error:

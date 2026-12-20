@@ -8,6 +8,10 @@ file is uploaded on its own. It has two roles:
 - **Inner** (``runner.py --inside``): runs in the provider's sandbox, next to the script.
   It checks the isolation, starts the script and records its exit code.
 
+The job may add ``--network internet`` to the outer part's command line, if the owner's
+configuration allows it. Then the sandbox may reach the internet, and only the internet
+check is left out; the metadata server and the Google API address must still not answer.
+
 There is no path that runs the script outside the sandbox. What the inner part writes is
 a claim: the script runs as the same user and could forge it, but only about itself.
 """
@@ -64,12 +68,21 @@ MARKER = "BLUEBOX_RUNNER_MARKER"
 # the check. A variable with another prefix is not noticed, but the script does not get it.
 COUNTERS = ("CLOUD_RUN_TASK_ATTEMPT", "CLOUD_RUN_TASK_INDEX")
 METADATA_SERVER = ("169.254.169.254", 80)
+INTERNET = "the internet"
 # None of these may answer. They are numbers because names do not resolve in the sandbox.
 CLOSED = {
     "the metadata server": METADATA_SERVER,
-    "the internet": ("1.1.1.1", 443),  # the address that the accepted live probe used
+    INTERNET: ("1.1.1.1", 443),  # the address that the accepted live probe used
     # private.googleapis.com, which private routing inside Google's network uses
     "a Google API address": ("199.36.153.8", 443),
+}
+# With the network on, the script may reach the internet. These must still not answer: the
+# metadata server hands out the worker identity's token. Its IPv6 address is the one that
+# Compute Engine documents; whether Cloud Run has it is not known, so it is tried as well.
+NETWORK_OPTION = "--network"
+NETWORKS = ("none", "internet")
+EGRESS_CLOSED = {name: address for name, address in CLOSED.items() if name != INTERNET} | {
+    "the metadata server's IPv6 address": ("fd20:ce::254", 80),
 }
 MAX_STATUS_BYTES = 64 * 1024
 MAX_FOLDERS = 1000  # apart from the file limit, because they hold no data
@@ -232,8 +245,11 @@ def can_write(folder: str) -> bool:
     return True
 
 
-def isolation_problems(hidden: list[str]) -> list[str]:
-    """Cheap checks before every script. Finding nothing is not proof of isolation."""
+def isolation_problems(hidden: list[str], network: str = "none") -> list[str]:
+    """Cheap checks before every script. Finding nothing is not proof of isolation.
+
+    With ``network`` "internet" only the internet check is left out. Everything else stays.
+    """
     problems = []
     if any(path_visible(path) for path in hidden):
         problems.append("the runner's folders are visible")
@@ -247,9 +263,10 @@ def isolation_problems(hidden: list[str]) -> list[str]:
             problems.append(f"provider variable present: {name}")
     if can_write(INSIDE_INPUT):
         problems.append("the input folder is writable")
-    with ThreadPoolExecutor(len(CLOSED)) as pool:  # together, so the check stays near 1 s
-        reached = list(pool.map(can_connect, CLOSED.values()))
-    problems += [f"{name} is reachable" for name, yes in zip(CLOSED, reached, strict=True) if yes]
+    closed = CLOSED if network == "none" else EGRESS_CLOSED
+    with ThreadPoolExecutor(len(closed)) as pool:  # together, so the check stays near 1 s
+        reached = list(pool.map(can_connect, closed.values()))
+    problems += [f"{name} is reachable" for name, yes in zip(closed, reached, strict=True) if yes]
     return problems
 
 
@@ -264,7 +281,7 @@ def inside() -> int:
     task = json.loads((Path(INSIDE_INPUT) / "task.json").read_text("utf-8"))
     if not task["enforce"]:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if problems := isolation_problems(task["hidden"]):
+    if problems := isolation_problems(task["hidden"], task.get("network", "none")):
         write_status({"stage": "isolation_failed", "problems": problems})
         return 1
     environment = {
@@ -333,8 +350,9 @@ def whole_number(value: Any) -> bool:
 class Sandbox:
     """One named session: start it idle, run one command in it, delete it."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, network: str = "none") -> None:
         self.name = name
+        self.network = network
 
     def _call(self, limit: float, *arguments: str) -> int | None:
         """Exit code, or None if the launcher did not answer in time."""
@@ -353,7 +371,12 @@ class Sandbox:
             raise SandboxError("sandbox_failed", "the sandbox launcher is not available") from None
 
     def start(self) -> None:
-        """Outbound traffic stays blocked because --allow-egress is never passed."""
+        """Outbound traffic stays blocked unless the job asked for the network.
+
+        ``--allow-egress`` is passed only then. The provider documents that it "disables
+        network isolation"; the inner check still refuses the metadata server.
+        """
+        egress = ["--allow-egress"] if self.network == "internet" else []
         code = self._call(
             LAUNCH_LIMIT_S,
             "run",
@@ -363,6 +386,7 @@ class Sandbox:
             f"--workdir={SCRATCH}",
             f"--mount=type=volume,src={INPUT_VOLUME},dst={INSIDE_INPUT},readonly",
             f"--mount=type=volume,src={WORK_VOLUME},dst={INSIDE_WORK}",
+            *egress,
             self.name,
             "--",
             *IDLE,
@@ -397,8 +421,11 @@ class Sandbox:
 
 
 class Runner:
-    def __init__(self, input_dir: Path, output_dir: Path, env: dict[str, str]) -> None:
+    def __init__(
+        self, input_dir: Path, output_dir: Path, env: dict[str, str], network: str = "none"
+    ) -> None:
         self.began = time.monotonic()
+        self.network = network  # from the job's own command line
         self.input_dir = input_dir
         self.spec: dict[str, Any] = json.loads((input_dir / "spec.json").read_text("utf-8"))
         self.index = int(env.get("CLOUD_RUN_TASK_INDEX", "0"))
@@ -434,6 +461,9 @@ class Runner:
         """Copy the listed files for the sandbox, and check the copies."""
         if self.count != self.spec["task_count"] or not 0 <= self.index < self.count:
             raise Rejected("the task index or count does not match the specification")
+        # Both must agree: the job, which the bucket cannot change, and the specification.
+        if self.spec.get("network", "none") != self.network:
+            raise Rejected("the network mode of the job and the specification differ")
         stage, work = Path(HOST_INPUT), Path(HOST_WORK)
         (stage / "inputs").mkdir(mode=0o755)
         for relative, expected in self.spec["files"].items():
@@ -455,6 +485,7 @@ class Runner:
                 "count": self.count,
                 "timeout_s": self.spec["timeout_s"],
                 "enforce": self.enforce,
+                "network": self.network,
                 "hidden": [str(self.input_dir), str(self.output_dir), HOST_INPUT, HOST_WORK],
             },
         )
@@ -467,7 +498,7 @@ class Runner:
         """Run the script in the sandbox until it ends, or a limit or stop request."""
         timings = self.result["sandbox"]
         work = Path(HOST_WORK)
-        sandbox = Sandbox(f"task-{self.index}")
+        sandbox = Sandbox(f"task-{self.index}", self.network)
         os.environ[MARKER] = "1"
         began = time.monotonic()
         sandbox.start()
@@ -592,7 +623,13 @@ class Runner:
 def main(arguments: list[str]) -> int:
     if arguments == ["--inside"]:
         return inside()
-    runner = Runner(Path(arguments[0]), Path(arguments[1]), dict(os.environ))
+    network = "none"
+    if len(arguments) == 4 and arguments[2] == NETWORK_OPTION and arguments[3] in NETWORKS:
+        network = arguments[3]
+    elif len(arguments) != 2:
+        print("[runner] refused: unknown arguments", flush=True)
+        return 1
+    runner = Runner(Path(arguments[0]), Path(arguments[1]), dict(os.environ), network)
     if not runner.enforce:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     else:

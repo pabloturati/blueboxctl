@@ -28,6 +28,11 @@ UNBOUNDED = (
     "the provider writes about the sandbox",
     "use of the project outside this tool",
 )
+# Replaces the first line above when the configuration lets the script reach the internet.
+EGRESS_UNBOUNDED = (
+    "internet traffic of the script: this configuration lets it reach the internet, and "
+    "nothing limits or counts that traffic"
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,7 @@ class Estimate:
     operations: Decimal
     download: Decimal
     prices_as_of: date
+    not_bounded: tuple[str, ...] = UNBOUNDED
 
     @property
     def ancillary(self) -> Decimal:
@@ -71,7 +77,7 @@ class Estimate:
             "billed_seconds_per_task": self.billed_seconds_per_task,
             "prices_as_of": self.prices_as_of.isoformat(),
             "is_maximum_bill": False,
-            "not_bounded": list(UNBOUNDED),
+            "not_bounded": list(self.not_bounded),
             "assumptions": [
                 f"{STARTUP_ALLOWANCE_S} s start-up allowance per task: {STARTUP_NOTE}",
                 f"{SHUTDOWN_S} s provider shutdown",
@@ -119,6 +125,9 @@ def estimate(request: Request, prices: Prices) -> Estimate:
         Decimal(len(request.script.data) + sum(len(item.data) for item in request.inputs)) / GIB
     )
     cent_fraction = Decimal("0.000001")
+    unbounded = UNBOUNDED
+    if request.network == "internet":
+        unbounded = (EGRESS_UNBOUNDED, *UNBOUNDED[1:])
     return Estimate(
         billed_seconds_per_task=seconds,
         compute=(tasks * seconds * rate).quantize(cent_fraction),
@@ -131,6 +140,7 @@ def estimate(request: Request, prices: Prices) -> Estimate:
         ).quantize(cent_fraction),
         download=(outputs * prices.internet_out_gib).quantize(cent_fraction),
         prices_as_of=prices.as_of,
+        not_bounded=unbounded,
     )
 
 

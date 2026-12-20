@@ -175,6 +175,18 @@ def _iso(unix: float | None) -> str | None:
     return None if unix is None else datetime.fromtimestamp(unix, UTC).isoformat()
 
 
+# What the script may reach. A record from an older version has none of it, which was true.
+NO_ACCESS: dict[str, Any] = {"network": "none"}
+
+
+def access(request: Request) -> dict[str, Any]:
+    return {"network": request.network}
+
+
+def access_warnings(request: Request) -> list[str]:
+    return ["workload_network_internet"] if request.network == "internet" else []
+
+
 class Lifecycle:
     def __init__(
         self,
@@ -241,7 +253,9 @@ class Lifecycle:
             "estimate": result.to_json(),
             "reserved_today_usd": str(today),
             "submitter_identity": self.config.submitter_identity,
-            "warnings": [] if self.config.submitter_identity else ["no_submitter_identity"],
+            "access": access(request),
+            "warnings": ([] if self.config.submitter_identity else ["no_submitter_identity"])
+            + access_warnings(request),
         }
 
     # --- the right run in the right place -----------------------------------------------
@@ -358,6 +372,8 @@ class Lifecycle:
             "max_log_bytes": MAX_LOG_BYTES,
             "provider_stop_test": request.provider_stop_test,
         }
+        if request.network != "none":
+            spec["network"] = request.network  # the runner checks it against the job
         files["runner.py"] = RUNNER_PATH.read_bytes()
         uploads = {f"in/{name}": data for name, data in files.items()}
         uploads[SPEC_FILE] = json.dumps(spec, sort_keys=True).encode()
@@ -431,6 +447,7 @@ class Lifecycle:
                 "estimate": result.to_json(),
                 "policy_version": policy_version(self.config.policy),
                 "tool_version": __version__,
+                "access": access(request),
                 "warnings": [],
                 "timings": {},
             },
@@ -493,6 +510,7 @@ class Lifecycle:
             prefix=run_prefix(run_id),
             input_volume_mib=request.input_volume_mib,
             work_volume_mib=request.work_volume_mib,
+            network=request.network,
         )
         # Written before the call: after a crash here, the run is treated as maybe sent.
         record = self.ledger.update(run_id, "submitting", submitted_unix=self.clock.now())
@@ -1324,6 +1342,7 @@ def report(record: Record, options: str = "") -> dict[str, Any]:
         else "read it from billing data; it can take a day or more",
         "timings": data.get("timings", empty),
         "versions": {"tool": data.get("tool_version"), "policy": data.get("policy_version")},
+        "access": data.get("access", NO_ACCESS),
         "warnings": data.get("warnings", []),
         "next_command": next_command(record, options),
     }

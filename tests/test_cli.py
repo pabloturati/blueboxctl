@@ -21,7 +21,7 @@ from blueboxctl.simulator.cloud import FakeCloud
 REPORT_KEYS = {
     "schema_version", "mode", "run_id", "state", "workload", "outputs", "cleanup", "estimate",
     "reserved_usd", "observed", "billed_cost_usd", "billed_cost_reason", "timings", "versions",
-    "warnings", "next_command", "compute_state",
+    "warnings", "next_command", "compute_state", "access",
 }  # fmt: skip
 
 

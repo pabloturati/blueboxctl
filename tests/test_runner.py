@@ -28,6 +28,7 @@ class Box:
     def __init__(self, root: Path) -> None:
         self.root, self.starts = root, 0
         self.processes: list[subprocess.Popen[bytes]] = []
+        self.arguments: list[str] = []  # what the job adds to the runner's command line
         self.input = root / "in"
         self.output = root / "out"
         (self.input / "script").mkdir(parents=True)
@@ -57,7 +58,7 @@ class Box:
         self.starts += 1
         box = {"FAKE_BOX": str(self.root / f"box-{self.starts}")}
         process = subprocess.Popen(
-            [sys.executable, *CONTAINER, RUNNER, self.input, self.output],
+            [sys.executable, *CONTAINER, RUNNER, self.input, self.output, *self.arguments],
             env={"PATH": os.environ["PATH"], "SECRET_MARK": "x"} | box | env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

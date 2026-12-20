@@ -26,6 +26,7 @@ from .config import (
     HARD_MAX_MEMORY_MIB,
     HARD_MAX_TASKS,
     HARD_MAX_TIMEOUT_S,
+    NETWORKS,
     RUNNER_MARGIN_S,
     Config,
 )
@@ -49,7 +50,7 @@ from .provider import (
     job_name,
     run_prefix,
 )
-from .runner import HOST_INPUT, HOST_WORK, INPUT_VOLUME, TEMPLATE, WORK_VOLUME
+from .runner import HOST_INPUT, HOST_WORK, INPUT_VOLUME, NETWORK_OPTION, TEMPLATE, WORK_VOLUME
 
 if TYPE_CHECKING:
     from google.auth.credentials import Credentials
@@ -92,6 +93,12 @@ def translated() -> Iterator[None]:
         raise ProviderAmbiguous("provider_unclear", type(error).__name__) from error
 
 
+def runner_arguments(network: str) -> list[str]:
+    """The runner's command line. The network mode is part of the job, not of the bucket."""
+    arguments = ["-I", f"{INPUT_MOUNT}/runner.py", INPUT_MOUNT, OUTPUT_MOUNT]
+    return arguments if network == "none" else [*arguments, NETWORK_OPTION, network]
+
+
 def build_job(spec: JobSpec) -> run_v2.Job:
     """The complete job. Retries, timeout, mounts and the sandbox are always explicit.
 
@@ -121,7 +128,7 @@ def build_job(spec: JobSpec) -> run_v2.Job:
         image=spec.image,
         sandbox_launcher=True,
         command=["python3"],
-        args=["-I", f"{INPUT_MOUNT}/runner.py", INPUT_MOUNT, OUTPUT_MOUNT],
+        args=runner_arguments(spec.network),
         resources=run_v2.ResourceRequirements(
             limits={"cpu": str(spec.cpu), "memory": f"{spec.memory_mib}Mi"}
         ),
@@ -175,7 +182,8 @@ def expected_job(spec: JobSpec) -> dict[str, Any]:
                 "image": spec.image,
                 "sandbox_launcher": True,
                 "command": ["python3"],
-                "args": ["-I", "/bluebox/in/runner.py", "/bluebox/in", "/bluebox/out"],
+                "args": ["-I", "/bluebox/in/runner.py", "/bluebox/in", "/bluebox/out"]
+                + ([] if spec.network == "none" else ["--network", spec.network]),
                 "resources": {
                     "limits": {"cpu": str(spec.cpu), "memory": f"{spec.memory_mib}Mi"},
                 },
@@ -224,6 +232,7 @@ def check_job(job: run_v2.Job, spec: JobSpec) -> None:
         and 1 <= spec.cpu <= HARD_MAX_CPU
         and 1 <= spec.memory_mib <= HARD_MAX_MEMORY_MIB
         and 1 <= spec.provider_timeout_s <= HARD_MAX_TIMEOUT_S + RUNNER_MARGIN_S
+        and spec.network in NETWORKS
         and re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", spec.image)
         and spec.name == job_name(run_id)
         and spec.prefix == run_prefix(run_id)
@@ -384,8 +393,9 @@ class GoogleProvider:
         """Send the create call exactly once. No client retry, and no waiting here."""
         job = build_job(spec)
         check_job(job, spec)
-        configured = (self.config.image, self.config.worker_identity, self.config.bucket)
-        if (spec.image, spec.worker_identity, spec.bucket) != configured:
+        config = self.config
+        configured = (config.image, config.worker_identity, config.bucket, config.workload.network)
+        if (spec.image, spec.worker_identity, spec.bucket, spec.network) != configured:
             raise ProviderError(
                 "unsafe_job", "the job does not match the configuration; it was not sent"
             )

@@ -4,7 +4,9 @@ It accepts only documented flags, and copies the documented exit codes: 0, or 1 
 error. IT DOES NOT ISOLATE ANYTHING. "Blocked" network and "hidden" folders are simulated
 by replacing the two check functions, so tests built on it say nothing about Google.
 
-``FAKE_SANDBOX_FAULT`` breaks one thing at a time.
+``FAKE_SANDBOX_FAULT`` breaks one thing at a time. With ``--allow-egress``, the simulated
+"internet" answers and nothing else does, unless a fault says so. That is what the tool
+expects from the provider, not what the provider has been seen to do.
 """
 
 import json
@@ -90,8 +92,12 @@ class Launcher:
         self.sessions.mkdir(exist_ok=True)
 
     def run(self, arguments: list[str]) -> int:
+        with (self.box / "launches.log").open("a") as log:  # for the tests: what was asked
+            log.write(json.dumps(arguments) + "\n")
         flags, (name,), command = split(arguments)
-        assert set(flags) <= {"--detach", "--template", "--write", "--workdir", "--mount"}
+        allowed = {"--detach", "--template", "--write", "--workdir", "--mount", "--allow-egress"}
+        assert set(flags) <= allowed
+        assert flags.get("--allow-egress", [""]) == [""], "a flag without a value"
         # Seen live on 2026-12-17: without a command the template session accepts no `exec`,
         # although `run` returned 0 and `delete` later finds the session.
         assert command in ([], ["/usr/bin/sleep", "7200"])
@@ -113,7 +119,7 @@ class Launcher:
                 subprocess.run(["/bin/chmod", "-R", "a-w", copy], check=True)
                 folder = copy
             mounts[fields["dst"]] = str(folder)
-        session = {"mounts": mounts, "running": bool(command)}
+        session = {"mounts": mounts, "running": bool(command), "egress": "--allow-egress" in flags}
         (self.sessions / name).write_text(json.dumps(session))
         return 0
 
@@ -138,7 +144,12 @@ class Launcher:
                 "inside",
                 json.dumps(session["mounts"]),
             ],
-            env={"PATH": os.environ["PATH"], "FAKE_BOX": str(self.box), "FAULT": self.fault},
+            env={
+                "PATH": os.environ["PATH"],
+                "FAKE_BOX": str(self.box),
+                "FAULT": self.fault,
+                "EGRESS": "1" if session.get("egress") else "",
+            },
             start_new_session=True,
         )
         # Note every process the script starts, so that one it leaves behind can be ended too.
@@ -184,7 +195,13 @@ def inside(mounts: dict[str, str]) -> int:
     runner.SCRATCH = str(scratch)
     fault = os.environ["FAULT"]
     runner.path_visible = lambda path: fault == "host_visible"
-    runner.can_connect = lambda address: fault in ("network_open", f"open {address[0]}")
+    internet = runner.CLOSED[runner.INTERNET]
+    egress = os.environ["EGRESS"] == "1"
+
+    def can_connect(address: tuple[str, int]) -> bool:
+        return fault in ("network_open", f"open {address[0]}") or (egress and address == internet)
+
+    runner.can_connect = can_connect
     # As seen live: the provider sets these two, and no other, in a template sandbox.
     os.environ["CLOUD_RUN_TASK_INDEX"] = "x" if fault == "odd_counter" else "0"
     os.environ["CLOUD_RUN_TASK_ATTEMPT"] = "0"

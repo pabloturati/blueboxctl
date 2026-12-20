@@ -50,6 +50,7 @@ class JobSpec:
     prefix: str
     input_volume_mib: int
     work_volume_mib: int
+    network: str = "none"  # "internet" only if the configuration's [workload] allows it
 
 
 @dataclass(frozen=True)
