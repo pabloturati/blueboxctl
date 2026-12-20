@@ -94,7 +94,7 @@ Read 2026-12-18 in the official documentation (links below). "Observed" means se
 
 ## Opt-in access, not checked live
 
-Everything above describes the default, which these settings do not change. The owner can give the script more, in the configuration's `[workload]` table. It then applies to every run of that configuration. A request cannot ask for it, and older versions of the tool refuse such a configuration. **None of this has run on Google Cloud.** It was tested against the simulator and a fake sandbox launcher, which isolate nothing. The provider facts it relies on are listed as unverified in [provider-assumptions.md](provider-assumptions.md#opt-in-access-not-checked-live).
+Everything above describes the default, which these settings do not change. The owner can give the script more, in the configuration's `[workload]` table. A request can only choose among what the configuration lists, and older versions of the tool refuse such a configuration. **None of this has run on Google Cloud.** It was tested against the simulator and a fake sandbox launcher, which isolate nothing. The provider facts it relies on are listed as unverified in [provider-assumptions.md](provider-assumptions.md#opt-in-access-not-checked-live).
 
 ### Network (`network = "internet"`)
 
@@ -118,6 +118,33 @@ The check is a check, not proof: it opens a connection to three addresses and cl
 | The script tries to get the worker's token | The check before the script, if the metadata server answers at that moment | The check is not a provider guarantee |
 | A changed specification in the bucket asks for the network | The runner compares it with the job's command line | – |
 
+### Secrets (`[workload.secrets]` and `--secret NAME`)
+
+The configuration lists Secret Manager secrets by reference, each with a pinned version number and in the configuration's project. A request names the ones it needs. Anything else is refused, before any upload, and the refusal does not repeat what was asked for, in case it was a value.
+
+| | |
+| --- | --- |
+| How the value travels | The job mounts each requested secret as a Cloud Run secret volume, for the trusted runner's container only. The runner copies the value into the sandbox's in-memory input volume, which the sandbox sees read-only. The script reads `$BLUEBOX_SECRETS_DIR/NAME` |
+| Where the value never goes | Your computer, the command line of any process, the bucket, the job's environment, the logs that `blueboxctl` writes, the ledger, `plan`, reports, `--json` output and error messages. Only names reach those; references are in the configuration and the job. Tests follow a made-up value through a whole simulated run and look for it in every file and output |
+| Who can read it | The script and every process it starts. The runner. The worker identity, and so anyone who can start jobs as the worker: **the submitter too**, with a job of its own. Anyone with `secretAccessor` on that secret |
+| What the script can do with it | Anything. It can print it (then it is in Cloud Logging), write it to an output file (then it is in the bucket and on your computer) or, with the network on, send it anywhere |
+| Permission | One `secretAccessor` binding per listed secret, for the worker only, on that secret only. `setup --print` prints it and grants nothing. The worker's other permissions do not change |
+
+**Why this delivery.** Three were possible, and two are ruled out by Google's own documentation. The sandbox reference says, for `--env`, "never pass secrets", and for `--mount`, "never mount secrets"; and a sandbox can only be given in-memory volumes, so a secret volume cannot reach it directly. Reading the value from the laptop and uploading it would put it in the bucket and on the submitter's side. So the value goes from Secret Manager to the runner's container, which already holds the worker's token and is trusted, and from there into the sandbox's private in-memory volume. That volume belongs to one task and is gone when it ends. The files are readable by any user in the sandbox, like the script itself, because the sandbox may use another user ID; only the runner and the sandbox see that volume. The runner hides its own copy of the mount (`/bluebox/secrets`) from the script and checks it is unreachable, as for the bucket folders. This still gives a value to a sandbox, which the reference advises against; it is done only for secrets the owner listed and the request named.
+
+**Checks.** Every secret the job mounts must be listed in the configuration, at the listed version, or the job is not sent. The runner refuses to start if the job's mounts and the bucket's specification name different secrets, if a value cannot be read, or if it is above 64 KiB. The script does not start if the files cannot be read in the sandbox. A version is always a number, so the plan and the record say which value was used; `latest` is refused.
+
+### Scenarios with secrets
+
+| What goes wrong | What limits it | What remains |
+| --- | --- | --- |
+| A request asks for a secret that is not listed | Refused before upload | – |
+| A request tries to give a value | No option takes one | – |
+| A changed specification in the bucket asks for another secret | The job mounts only what was requested; the runner compares the two | – |
+| The script leaks the value | Nothing in this tool | The value is in logs, outputs or, with the network on, anywhere |
+| The submitter's key is stolen | – | It can start a job as the worker and read every secret the worker can |
+| A secret is listed by mistake | Each run's plan shows its name, and `setup --print` the binding | Once granted, every request can name it |
+
 ## Supply chain
 
 - The tool itself has no dependency. Real runs use three Google client libraries and what they need. Exact tested versions and hashes are in `uv.lock`.
@@ -134,6 +161,8 @@ The check is a check, not proof: it opens a connection to three addresses and cl
 - Behaviour on accounts, regions or machine sizes other than those in the study.
 
 ## Sources
+
+Read 2026-12-20, for [opt-in access](#opt-in-access-not-checked-live): `run/docs/code-execution`, `run/docs/reference/sandbox-cli`, `run/docs/configuring/jobs/sandboxes`, `run/docs/configuring/jobs/secrets`.
 
 Read 2026-12-18, on docs.cloud.google.com:
 - Sandbox: `run/docs/code-execution`, `run/docs/configuring/jobs/sandboxes`, `run/docs/reference/sandbox-cli`

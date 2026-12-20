@@ -18,6 +18,8 @@ This is only about **live** commands. `--dry-run`, `plan`, `setup --print` and `
 | **Worker**, a service account | The runner, the trusted code around your script | Read and write files in the one bucket |
 | **Your script** | Your work, in the sandbox | Nothing in Google Cloud. It has no credentials |
 
+That table is the default. The configuration's [opt-in access](../README.md#opt-in-access-for-the-script) can change two rows, as below. Neither has been tested on Google Cloud.
+
 ## What happens in a live run
 
 1. `blueboxctl` checks the request and the limits. Nothing has been sent yet.
@@ -127,9 +129,30 @@ gcloud auth application-default revoke
 
 This also signs out every other program that uses the same sign-in. It does not sign out `gcloud` itself; that is `gcloud auth revoke`. A pass that was already issued can stay valid until its hour is over.
 
+## Secrets for the script
+
+Only if the configuration's `[workload.secrets]` lists them, and only those a request names with `--secret`. Not tested on Google Cloud.
+
+| Who | What changes |
+| --- | --- |
+| **You** | Nothing. `blueboxctl` never reads a value: your sign-in is not used for Secret Manager, and the value never reaches your computer unless the script writes it to an output |
+| **Submitter** | No new permission. But it can start jobs as the worker, so **anyone with the submitter's pass can read every secret the worker can**, with a job of their own |
+| **Worker** | `roles/secretmanager.secretAccessor` on each listed secret, one binding each, on that secret only. The job's secret volumes use it. The runner, which acts as the worker, reads the value and copies it for the script |
+| **Your script** | Can read each secret it was given, and so can every process it starts. Still no Google credentials: the value is a file, not a token for Google Cloud |
+
+`setup --print` prints the bindings and grants nothing:
+
+```bash
+gcloud secrets add-iam-policy-binding api-token --project="$PROJECT" \
+  --member="serviceAccount:$WORKER" --role=roles/secretmanager.secretAccessor
+```
+
+A binding allows every version of that secret. The configuration pins one version, so each run's plan and record say which. To take access away, remove the binding; the next run that names the secret fails before the script starts.
+
 ## What this does not protect
 
 - **Your computer.** Someone who can read your files can use your saved sign-in. So can a script you run with `--simulate --trust-script`, because it runs as you, with no isolation.
 - **You.** The submitter limits what the tool does, not what you can do with your own account.
+- **A secret, once given to a script.** The script can print it, write it to an output or, with the network on, send it anywhere.
 
 More: [threat model](threat-model.md), [security](../SECURITY.md).

@@ -269,15 +269,20 @@ These are a few runs, not a promise, and a faster local computer beat both. All 
 
 **Not tested on Google Cloud.** These settings were tested against the simulator only. They rest on [provider assumptions](docs/provider-assumptions.md#opt-in-access-not-checked-live) that a live check still has to confirm.
 
-By default the script has no internet and no credentials, and nothing in this section changes that. The owner can turn the following on in the configuration. It then applies to every run of that configuration, and to no other. A request cannot turn it on. Older versions of `blueboxctl` refuse a configuration that has a `[workload]` table.
+By default the script has no internet and no credentials, and nothing in this section changes that. The owner can turn the following on in the configuration. A request cannot turn on anything that the configuration does not list. Older versions of `blueboxctl` refuse a configuration that has a `[workload]` table.
 
 ```toml
 [workload]
-network = "internet"   # default "none"
+network = "internet"   # default "none"; applies to every run of this configuration
+
+[workload.secrets]     # default: none; each request names the ones it needs
+api = "projects/my-bluebox-lab/secrets/api-token/versions/3"
 ```
 
 - **`network = "internet"`** lets the script open connections. The sandbox's network isolation is off for these runs. Before every script, the runner still checks that the metadata server and the Google API address do not answer, and does not start the script if one does: that is where a process would get the worker's token. This is a check before the script, not a guarantee from Google. Google does not document whether a sandbox with the network on can reach the metadata server.
 - **Its internet traffic is not bounded** by the estimate or by any limit here. `plan` shows the setting and a warning, and the report and the record of each run say what it was allowed. See the [threat model](docs/threat-model.md#opt-in-access-not-checked-live).
+- **`[workload.secrets]`** lists Secret Manager secrets by reference, each with a pinned version number, in the configuration's project. A run gets a secret only if the request names it: `blueboxctl run job.py --secret api`. A name that is not listed is refused, and no option takes a value. The script reads the value from the file `$BLUEBOX_SECRETS_DIR/api`.
+- **Who can read a secret:** the script and every process it starts, the worker identity, and anyone who can start jobs as the worker, the submitter included. With the network on, the script can also send it anywhere. `blueboxctl` never writes a value to your computer, the bucket, the logs, the ledger, a report or an error message; the script can. `setup --print` prints the one permission to grant per secret and grants nothing. See [who can read what](docs/authentication.md#secrets-for-the-script).
 
 ### When things go wrong
 
@@ -335,7 +340,7 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 
-`access` says what the script was allowed to reach: `network` is `none` or `internet` (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none`, which was true then. `plan --json` has the same field.
+`access` says what the script was allowed to reach: `network` is `none` or `internet`, and `secrets` lists the names of the secrets it was given, never their values (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none` and `[]`, which was true then. `plan --json` has the same field.
 
 ## Writing a script
 
@@ -346,6 +351,7 @@ Use the Python standard library only. Your script gets:
 | `BLUEBOX_INPUT_DIR` | Folder with your `--input` files, read-only |
 | `BLUEBOX_OUTPUT_DIR` | Write results here |
 | `BLUEBOX_TASK_INDEX`, `BLUEBOX_TASK_COUNT` | Which copy this is, with `--tasks` |
+| `BLUEBOX_SECRETS_DIR` | Only with `--secret`: a read-only folder with one file per secret, named as in the configuration |
 
 Scratch files go in `/tmp`. Output stops being logged after 10,000 lines or 1 MiB per task, and `logs` shows the newest 2,000 lines that the container printed. Google's own system and audit entries are only in the Cloud console; audit entries name whoever ran the command. Up to 100 output files per task are collected, in at most 1,000 folders. Two names that differ only in upper and lower case are refused. Inputs, outputs and scratch files all use the task's memory. [`examples/hello.py`](examples/hello.py) is a small example.
 

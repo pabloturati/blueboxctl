@@ -45,3 +45,9 @@ max_output_mib = 10                     # per task; default 50
 # on Google Cloud yet. Older versions of blueboxctl refuse a configuration with this table.
 # [workload]
 # network = "internet"                  # default "none": the script reaches nothing
+#
+# Secrets that a request may give the script with --secret NAME. References only, never
+# values; a pinned version number in this project. `setup --print` shows the permission to
+# grant for each one. Not tested on Google Cloud.
+# [workload.secrets]
+# api = "projects/my-bluebox-lab/secrets/api-token/versions/3"
