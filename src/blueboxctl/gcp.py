@@ -26,8 +26,12 @@ from .config import (
     HARD_MAX_MEMORY_MIB,
     HARD_MAX_TASKS,
     HARD_MAX_TIMEOUT_S,
+    LABEL_KEY,
+    LABEL_VALUE,
+    MAX_LABELS,
     MAX_SECRETS,
     NETWORKS,
+    RESERVED_LABELS,
     RUNNER_MARGIN_S,
     SECRET_ID,
     SECRET_NAME,
@@ -270,8 +274,18 @@ def check_job(job: run_v2.Job, spec: JobSpec) -> None:
     ``max_retries`` as 3, and an unset ``parallelism`` as "as many as possible".
     """
     run_id = spec.labels.get("bluebox-run", "")
+    tool = ("managed-by", "bluebox-install", "bluebox-run", "bluebox-spec")
+    caller = {key: value for key, value in spec.labels.items() if key not in tool}
     allowed = (
-        1 <= spec.tasks <= HARD_MAX_TASKS
+        spec.labels.get("managed-by") == TOOL_LABEL
+        and len(caller) <= MAX_LABELS
+        and all(
+            LABEL_KEY.fullmatch(key)
+            and LABEL_VALUE.fullmatch(value)
+            and not key.startswith(RESERVED_LABELS)
+            for key, value in caller.items()
+        )
+        and 1 <= spec.tasks <= HARD_MAX_TASKS
         and 1 <= spec.cpu <= HARD_MAX_CPU
         and 1 <= spec.memory_mib <= HARD_MAX_MEMORY_MIB
         and 1 <= spec.provider_timeout_s <= HARD_MAX_TIMEOUT_S + RUNNER_MARGIN_S

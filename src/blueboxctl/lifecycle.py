@@ -256,6 +256,7 @@ class Lifecycle:
             "reserved_today_usd": str(today),
             "submitter_identity": self.config.submitter_identity,
             "access": access(request),
+            "labels": dict(request.labels),
             "warnings": ([] if self.config.submitter_identity else ["no_submitter_identity"])
             + access_warnings(request),
         }
@@ -452,6 +453,8 @@ class Lifecycle:
                 "policy_version": policy_version(self.config.policy),
                 "tool_version": __version__,
                 "access": access(request),
+                "labels": dict(request.labels),
+                "idempotency_key": request.key,
                 "warnings": [],
                 "timings": {},
             },
@@ -503,7 +506,8 @@ class Lifecycle:
             raise
         spec = JobSpec(
             name=job_name(run_id),
-            labels=labels(run_id, self.ledger.install_id, record.spec_hash),
+            # The tool's labels win; the caller's cannot use those names anyway.
+            labels=dict(request.labels) | labels(run_id, self.ledger.install_id, record.spec_hash),
             image=self.config.image,
             worker_identity=self.config.worker_identity,
             cpu=request.cpu,

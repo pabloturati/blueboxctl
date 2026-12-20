@@ -156,6 +156,15 @@ def _request_options(parser: argparse.ArgumentParser) -> None:
         "by its name there; repeat for more. The script reads it as a file in "
         "$BLUEBOX_SECRETS_DIR, and so can everything it starts. A value is never accepted here",
     )
+    parser.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="a label of your own, put on the job and kept in the ledger; repeat for up to 8. "
+        "Lowercase letters, digits, '_' and '-' only. Part of the request: the same "
+        "--idempotency-key with other labels is refused",
+    )
     # Test-only: see experiment E13. It removes the runner's limit, never the provider's.
     parser.add_argument("--provider-stop-test", action="store_true", help=argparse.SUPPRESS)
 
@@ -384,6 +393,10 @@ def _with_options(text: str, options: str) -> str:
 def _home(variable: str, fallback: str) -> Path:
     value = os.environ.get(variable)
     return Path(value) if value else Path.home() / fallback
+
+
+def _utc(unix: float) -> str:
+    return datetime.fromtimestamp(unix, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _strict_from_environment() -> bool:
@@ -747,6 +760,7 @@ class App:
             max_estimated_cost=options.max_estimated_cost,
             provider_stop_test=options.provider_stop_test,
             secrets=options.secret,
+            labels=options.label,
         )
 
     def show(self, value: dict[str, Any], text: str) -> None:
@@ -884,6 +898,10 @@ class App:
                 "state": record.state,
                 "workload": record.data.get("workload", {}).get("status"),
                 "reserved_usd": str(record.reserved_usd),
+                "created": _utc(record.created_unix),
+                # Not recorded before this version: null and {} then.
+                "idempotency_key": record.data.get("idempotency_key"),
+                "labels": record.data.get("labels", {}),
             }
             for record in records
         ]

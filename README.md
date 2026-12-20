@@ -157,6 +157,8 @@ blueboxctl reconcile                        # report anything this tool left in 
 blueboxctl budget                           # limits and today's total; reads the ledger only
 ```
 
+`--label KEY=VALUE` (up to 8) puts labels of your own on the job and in the ledger, for your own bookkeeping; the tool never acts on them. Keys and values use lowercase letters, digits, `_` and `-`; names starting with `bluebox` or `goog`, and `managed-by`, are refused. Labels are part of the request, so the same `--idempotency-key` with other labels is refused.
+
 Outputs land in `out/RUN/task-N/` unless you pass `--out DIR`. Only you can read them. A folder named `.bluebox-partial-*` is left from a command that was killed, and can be deleted. The text report says whether the compute **may still be active**, and ends with the next command to run, if there is one. Add `--json` to any command for one JSON document on standard output instead; see [JSON output](#json-output).
 
 ### Where your files go
@@ -354,6 +356,8 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 
 `access` says what the script was allowed to reach: `network` is `none` or `internet`, and `secrets` lists the names of the secrets it was given, never their values (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none` and `[]`, which was true then. `plan --json` has the same field.
+
+Each row of `list --json` has `run_id`, `state`, `workload`, `reserved_usd`, `created` (UTC, ISO 8601), `idempotency_key` and `labels`. A run recorded by an older version has `null` and `{}` for the last two.
 
 `budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version` and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created` and `install_id`.
 

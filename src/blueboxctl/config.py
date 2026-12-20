@@ -65,6 +65,12 @@ MAX_SECRETS = 8
 MAX_SECRET_BYTES = 64 * 1024  # Secret Manager's own limit for one version
 SECRET_NAME = re.compile(r"[a-z]([a-z0-9-]{0,38}[a-z0-9])?")  # also part of a volume name
 SECRET_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
+# The caller's own labels, put on the job and kept in the ledger. Stricter than Google's
+# rules: lowercase ASCII only. Names that this tool uses, or Google reserves, are refused.
+MAX_LABELS = 8
+LABEL_KEY = re.compile(r"[a-z][a-z0-9_-]{0,62}")
+LABEL_VALUE = re.compile(r"[a-z0-9_-]{0,63}")
+RESERVED_LABELS = ("bluebox", "managed-by", "goog", "run.googleapis", "cloud.googleapis")
 # A pinned version, never "latest": the plan and the record must say which value it is.
 _SECRET_REF = re.compile(r"projects/([^/]{1,64})/secrets/([^/]{1,255})/versions/([1-9][0-9]{0,9})")
 
@@ -350,6 +356,7 @@ class Request:
     provider_stop_test: bool = False
     network: str = "none"  # from the configuration's [workload], never from the request
     secrets: tuple[SecretRef, ...] = ()  # named by the request, allowed by the configuration
+    labels: tuple[tuple[str, str], ...] = ()  # the caller's, sorted; never read by this tool
 
     @property
     def provider_timeout_s(self) -> int:
@@ -389,8 +396,31 @@ class Request:
             identity["network"] = self.network
         if self.secrets:
             identity["secrets"] = [[item.name, item.reference] for item in self.secrets]
+        if self.labels:  # the same key with other labels is another request
+            identity["labels"] = [list(item) for item in self.labels]
         text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(text.encode()).hexdigest()
+
+
+def parse_labels(items: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """``key=value`` pairs for the caller's own bookkeeping. The value may be empty."""
+    if len(items) > MAX_LABELS:
+        raise InvalidInput("too_many_labels", f"at most {MAX_LABELS} labels")
+    found: dict[str, str] = {}
+    for item in items:
+        key, equals, value = item.partition("=")
+        if not equals or not LABEL_KEY.fullmatch(key) or not LABEL_VALUE.fullmatch(value):
+            raise InvalidInput(
+                "invalid_label",
+                "a label is KEY=VALUE: a key of up to 63 lowercase letters, digits, '_' and "
+                "'-', starting with a letter, and a value of up to 63 of the same",
+            )
+        if key.startswith(RESERVED_LABELS):
+            raise InvalidInput("reserved_label", f"the label {key} is reserved")
+        if key in found:
+            raise InvalidInput("duplicate_label", f"the label {key} is given twice")
+        found[key] = value
+    return tuple(sorted(found.items()))
 
 
 def choose_secrets(config: Config, names: Sequence[str]) -> tuple[SecretRef, ...]:
@@ -467,6 +497,7 @@ def build_request(
     max_estimated_cost: str | None = None,
     provider_stop_test: bool = False,
     secrets: Sequence[str] = (),
+    labels: Sequence[str] = (),
 ) -> Request:
     """Validate everything that can be checked before a price or a provider is needed."""
     policy = config.policy
@@ -524,6 +555,7 @@ def build_request(
         provider_stop_test=provider_stop_test,
         network=config.workload.network,
         secrets=choose_secrets(config, secrets),
+        labels=parse_labels(labels),
     )
     check_totals(policy, request)
     needed = request.input_volume_mib + request.work_volume_mib + SCRIPT_MEMORY_MIB
