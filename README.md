@@ -1,5 +1,7 @@
 # BlueBox
 
+[![tests](https://github.com/pabloturati/blueboxctl/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/pabloturati/blueboxctl/actions/workflows/tests.yml?query=branch%3Amain)
+
 Run one Python script on short-lived Google Cloud compute. See the estimate first, get the files back, and confirm that nothing is left running. The command is `blueboxctl`.
 
 > **Research preview.** Run only your own, trusted scripts. Read [SECURITY.md](SECURITY.md) first.
