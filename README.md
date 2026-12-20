@@ -60,8 +60,8 @@ With `--tasks`, every task gets the same script and is told which slice is its o
 
 | | |
 | --- | --- |
-| Computer | macOS on Apple silicon, or Linux: the install, the tests and the offline modes are checked on Ubuntu (x86-64 and ARM). Real cloud runs have only been started from a Mac. On a minimal Linux system, `--simulate` needs the `ps` command (package `procps`). Windows does not work (the ledger uses `fcntl`) |
-| Python | 3.12 or later. The tests run on 3.12 and 3.14 |
+| Computer | macOS on Apple silicon, or Linux: the install, the tests and the offline modes are checked on Ubuntu (x86-64 and ARM) and Debian 13 (x86-64). Real cloud runs have only been started from a Mac. On a minimal Linux system, `--simulate` needs the `ps` command (package `procps`). Windows does not work (the ledger uses `fcntl`) |
+| Python | 3.12 or later. The tests run on 3.12 and 3.14 for every change, and passed on 3.13 |
 | Installer | [Homebrew](https://brew.sh), or [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). uv finds or downloads a suitable Python by itself, so an older system Python is no problem |
 | For real runs | A Google Cloud project used only for this tool, the `gcloud` CLI to sign in, and access to the Cloud Run sandbox (Preview). The offline modes need none of this |
 
