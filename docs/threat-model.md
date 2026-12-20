@@ -103,7 +103,7 @@ Read 2026-12-18 in the official documentation (links below). "Observed" means se
 - Attacks on the sandbox, its launcher or the kernel.
 - Google's isolation between customers.
 - The contents of the container image.
-- Linux and Windows computers.
+- Real cloud runs started from Linux (only the offline modes and tests are checked there), and Windows computers.
 - Behaviour on accounts, regions or machine sizes other than those in the study.
 
 ## Sources
