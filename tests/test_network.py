@@ -142,7 +142,7 @@ def test_the_estimate_says_that_internet_traffic_is_not_bounded(online: Bench) -
     unbounded = plan["estimate"]["not_bounded"]
     assert unbounded[0].startswith("internet traffic of the script: this configuration lets it")
     assert unbounded[1:] == list(UNBOUNDED[1:])
-    assert plan["access"] == {"network": "internet"}
+    assert plan["access"] == {"network": "internet", "secrets": []}
     assert "workload_network_internet" in plan["warnings"]
     assert plan["isolation"] == ISOLATION
     assert online.cloud.writes == 0
@@ -151,7 +151,7 @@ def test_the_estimate_says_that_internet_traffic_is_not_bounded(online: Bench) -
 def test_the_default_plan_is_as_before(bench: Bench) -> None:
     plan = bench.lifecycle().plan(bench.request())
     assert plan["estimate"]["not_bounded"] == list(UNBOUNDED)
-    assert plan["access"] == {"network": "none"}
+    assert plan["access"] == {"network": "none", "secrets": []}
     assert "workload_network_internet" not in plan["warnings"]
 
 
@@ -329,9 +329,9 @@ def test_a_networked_run_is_recorded_and_reported(online: Bench) -> None:
     lifecycle = online.lifecycle()
     record = lifecycle.finish(lifecycle.submit(online.request(), online.out()).run_id)
     assert (exit_code(record), record.data["workload"]["status"]) == (0, "succeeded")
-    assert record.data["access"] == {"network": "internet"}
+    assert record.data["access"] == {"network": "internet", "secrets": []}
     assert record.data["estimate"]["not_bounded"][0].startswith("internet traffic of the script")
-    assert report(record)["access"] == {"network": "internet"}
+    assert report(record)["access"] == {"network": "internet", "secrets": []}
     (folder,) = online.cloud.root.glob("executions/*.box-0")
     assert egress_asked(folder) == [True]
 
@@ -343,7 +343,7 @@ def test_a_default_run_fails_when_anything_answers(bench: Bench, fault: str) -> 
     record = lifecycle.finish(lifecycle.submit(bench.request(), bench.out()).run_id)
     assert record.data["workload"]["category"] == "isolation_failed"
     assert exit_code(record) == 10
-    assert record.data["access"] == {"network": "none"}
+    assert record.data["access"] == {"network": "none", "secrets": []}
     (folder,) = bench.cloud.root.glob("executions/*.box-0")
     assert egress_asked(folder) == [False]
 
@@ -363,7 +363,7 @@ def test_a_record_from_an_older_version_reports_no_access(bench: Bench) -> None:
     lifecycle = bench.lifecycle()
     record = lifecycle.finish(lifecycle.submit(bench.request(), bench.out()).run_id)
     del record.data["access"]
-    assert report(record)["access"] == {"network": "none"}
+    assert report(record)["access"] == {"network": "none", "secrets": []}
 
 
 def test_the_command_line_reports_and_warns(terminal: Terminal) -> None:
@@ -373,7 +373,7 @@ def test_the_command_line_reports_and_warns(terminal: Terminal) -> None:
     assert "blueboxctl: warning: the configuration lets the script reach the internet" in errors
     assert "Access      network: internet" in output
     code, data = terminal.json("status", output.split()[1])
-    assert data["access"] == {"network": "internet"}
+    assert data["access"] == {"network": "internet", "secrets": []}
 
 
 def test_setup_mentions_the_network_but_grants_nothing_for_it() -> None:

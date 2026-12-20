@@ -87,6 +87,19 @@ _NETWORK = """
 """
 
 
+_SECRETS = """
+# 8. Secrets that requests may give the script ([workload.secrets]). Create each secret and
+#    its version yourself; a value never goes in this file or in the configuration.
+#    Each binding is on ONE secret, for the worker only, and allows every version of it.
+#    Anyone who can start jobs as the worker can read these secrets: the submitter too.
+gcloud services enable secretmanager.googleapis.com --project="$PROJECT"
+"""
+_ACCESSOR_BINDING = """\
+gcloud secrets add-iam-policy-binding {secret} --project="$PROJECT" \\
+  --member="serviceAccount:$WORKER" --role=roles/secretmanager.secretAccessor
+"""
+
+
 def setup_text(config: Config) -> str:
     text = _TEMPLATE.format(
         project=config.project,
@@ -99,4 +112,6 @@ def setup_text(config: Config) -> str:
     )
     if config.workload.network != "none":
         text += _NETWORK
+    if secrets := sorted({item.secret for item in config.workload.secrets}):
+        text += _SECRETS + "".join(_ACCESSOR_BINDING.format(secret=name) for name in secrets)
     return text

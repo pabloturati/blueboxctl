@@ -8,6 +8,10 @@ file is uploaded on its own. It has two roles:
 - **Inner** (``runner.py --inside``): runs in the provider's sandbox, next to the script.
   It checks the isolation, starts the script and records its exit code.
 
+Secrets, if the request named any, are mounted by the job for the outer part only. It
+copies each value into the sandbox's read-only, in-memory input volume, and never writes it
+anywhere else. Inside, the script and everything it starts can read those files.
+
 The job may add ``--network internet`` to the outer part's command line, if the owner's
 configuration allows it. Then the sandbox may reach the internet, and only the internet
 check is left out; the metadata server and the Google API address must still not answer.
@@ -60,6 +64,14 @@ HOST_WORK = "/bluebox/sandbox-work"
 INSIDE_INPUT = "/sandbox/input"
 INSIDE_WORK = "/sandbox/work"
 SCRATCH = "/tmp"  # noqa: S108 - private to the sandbox, in memory, gone with it
+# The job's secret volumes, one folder per name, for this outer part only. A sandbox can
+# only be given in-memory volumes, so the value is copied into one. The provider's CLI
+# reference advises against giving secrets to a sandbox at all: this is done only for
+# secrets that the owner's configuration lists and the request names.
+SECRETS_HOST = "/bluebox/secrets"
+SECRET_FILE = "value"  # noqa: S105 - a file name, not a value
+SECRETS = "secrets"  # the folder in the sandbox's input volume
+MAX_SECRET_BYTES = 64 * 1024
 
 # Set in the runner's own environment. Seen in the sandbox, it proves inheritance.
 MARKER = "BLUEBOX_RUNNER_MARKER"
@@ -270,6 +282,10 @@ def isolation_problems(hidden: list[str], network: str = "none") -> list[str]:
     return problems
 
 
+def readable(folder: str, name: str) -> bool:
+    return NAME.fullmatch(name) is not None and os.access(f"{folder}/{name}", os.R_OK)
+
+
 def write_status(value: dict[str, Any]) -> None:
     folder = Path(INSIDE_WORK) / "status"
     side = folder / "status.tmp"
@@ -284,6 +300,10 @@ def inside() -> int:
     if problems := isolation_problems(task["hidden"], task.get("network", "none")):
         write_status({"stage": "isolation_failed", "problems": problems})
         return 1
+    secrets = f"{INSIDE_INPUT}/{SECRETS}"
+    if unreadable := [name for name in task.get("secrets", []) if not readable(secrets, name)]:
+        write_status({"stage": "secrets_unreadable", "problems": unreadable})
+        return 1
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": SCRATCH,
@@ -295,6 +315,8 @@ def inside() -> int:
         "BLUEBOX_TASK_INDEX": str(task["index"]),
         "BLUEBOX_TASK_COUNT": str(task["count"]),
     }
+    if task.get("secrets"):
+        environment["BLUEBOX_SECRETS_DIR"] = secrets  # the folder, never a value
     write_status({"stage": "started"})
     started = time.monotonic()
     process = subprocess.Popen(
@@ -475,6 +497,8 @@ class Runner:
             target.chmod(0o644)
             if sha256_file(target) != expected:
                 raise Rejected(f"{relative} does not match its hash")
+        names = self.spec.get("secrets", [])
+        self.stage_secrets(stage, names)
         shutil.copyfile(__file__, stage / "runner.py")
         (stage / "runner.py").chmod(0o644)
         write_json(
@@ -486,13 +510,52 @@ class Runner:
                 "timeout_s": self.spec["timeout_s"],
                 "enforce": self.enforce,
                 "network": self.network,
-                "hidden": [str(self.input_dir), str(self.output_dir), HOST_INPUT, HOST_WORK],
+                "secrets": names,
+                "hidden": [
+                    str(self.input_dir),
+                    str(self.output_dir),
+                    HOST_INPUT,
+                    HOST_WORK,
+                    SECRETS_HOST,
+                ],
             },
         )
         (stage / "task.json").chmod(0o644)
         for name in ("out", "status"):
             (work / name).mkdir()
             (work / name).chmod(0o777)  # the sandbox may use another user ID
+
+    def stage_secrets(self, stage: Path, names: list[str]) -> None:
+        """Copy each mounted secret into the sandbox's input volume.
+
+        The job mounts exactly the requested secrets, and the specification names them; both
+        must agree. A value is never hashed, printed or written anywhere else, and no message
+        here holds one. The files are readable by any user, like the script, because the
+        sandbox may use another user ID. Only this runner and the sandbox see that volume.
+        """
+        host = Path(SECRETS_HOST)
+        mounted = sorted(path.name for path in host.iterdir()) if host.is_dir() else []
+        if not isinstance(names, list) or sorted(names) != mounted:
+            raise Rejected("the secrets of the job and the specification differ")
+        if not names:
+            return
+        folder = stage / SECRETS
+        folder.mkdir(mode=0o700)  # opened up once every file is written
+        for name in names:
+            if not isinstance(name, str) or not NAME.fullmatch(name):
+                raise Rejected("a secret has an unsupported name")
+            try:
+                with (host / name / SECRET_FILE).open("rb") as handle:
+                    value = handle.read(MAX_SECRET_BYTES + 1)
+            except OSError as error:
+                raise Rejected(f"secret {name} cannot be read ({type(error).__name__})") from None
+            if len(value) > MAX_SECRET_BYTES:
+                raise Rejected(f"secret {name} is above {MAX_SECRET_BYTES} bytes")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(folder / name, flags, 0o400), "wb") as handle:
+                handle.write(value)
+            (folder / name).chmod(0o444)
+        folder.chmod(0o555)
 
     def execute(self) -> None:
         """Run the script in the sandbox until it ends, or a limit or stop request."""
@@ -545,6 +608,8 @@ class Runner:
     def settle(self, status: str | None, claim: dict[str, Any]) -> None:
         """Combine what the runner saw with what the inner part recorded."""
         stage = claim.get("stage")
+        if stage == "secrets_unreadable":
+            raise SandboxError("sandbox_failed", "the secret files cannot be read in the sandbox")
         if stage == "isolation_failed":
             listed = claim.get("problems")
             found = [str(item)[:100] for item in (listed if isinstance(listed, list) else [])][:10]

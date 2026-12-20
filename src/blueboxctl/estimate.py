@@ -33,6 +33,10 @@ EGRESS_UNBOUNDED = (
     "internet traffic of the script: this configuration lets it reach the internet, and "
     "nothing limits or counts that traffic"
 )
+# Added when a request names secrets. Small, but not in the packaged price table.
+SECRETS_UNBOUNDED = (
+    "Secret Manager: one read of each requested secret per task, and the stored versions"
+)
 
 
 @dataclass(frozen=True)
@@ -125,9 +129,11 @@ def estimate(request: Request, prices: Prices) -> Estimate:
         Decimal(len(request.script.data) + sum(len(item.data) for item in request.inputs)) / GIB
     )
     cent_fraction = Decimal("0.000001")
-    unbounded = UNBOUNDED
+    unbounded: tuple[str, ...] = UNBOUNDED
     if request.network == "internet":
         unbounded = (EGRESS_UNBOUNDED, *UNBOUNDED[1:])
+    if request.secrets:
+        unbounded = (*unbounded, SECRETS_UNBOUNDED)
     return Estimate(
         billed_seconds_per_task=seconds,
         compute=(tasks * seconds * rate).quantize(cent_fraction),

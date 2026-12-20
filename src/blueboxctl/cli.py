@@ -54,6 +54,7 @@ from .ledger import Ledger, Record
 from .lifecycle import (
     Clock,
     Lifecycle,
+    access_warnings,
     cleanup_failed,
     compute_state,
     exit_code,
@@ -144,6 +145,15 @@ def _request_options(parser: argparse.ArgumentParser) -> None:
         help="refuse the run before anything is created if its upper estimate is above this "
         "amount. A refusal threshold, not a bill cap: the bill is not limited by it. It can "
         "only be lower than the policy's per-run limit",
+    )
+    parser.add_argument(
+        "--secret",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="give the script one secret that the configuration's [workload.secrets] lists, "
+        "by its name there; repeat for more. The script reads it as a file in "
+        "$BLUEBOX_SECRETS_DIR, and so can everything it starts. A value is never accepted here",
     )
     # Test-only: see experiment E13. It removes the runner's limit, never the provider's.
     parser.add_argument("--provider-stop-test", action="store_true", help=argparse.SUPPRESS)
@@ -280,6 +290,8 @@ _WARNINGS = {
     "overlap_below_task_count": "some tasks started only after others had ended",
     "workload_network_internet": "the configuration lets the script reach the internet: the "
     "sandbox's network isolation is off, and that traffic is not bounded by the estimate",
+    "workload_secrets": "the script, and every process it starts, can read the requested "
+    "secrets; they reach no file, log or record of this tool unless the script puts them there",
 }
 _EXAMPLE_CONFIG = "example_configuration"
 _WARNINGS[_EXAMPLE_CONFIG] = (
@@ -511,10 +523,12 @@ def _human(record: Record, options: str = "") -> str:
 
 
 def _access_line(access: dict[str, Any]) -> str | None:
-    """Only for a run that may reach more than its own files."""
-    if access.get("network", "none") == "none":
+    """Only for a run that may reach more than its own files. Secrets by name only."""
+    network, secrets = access.get("network", "none"), access.get("secrets") or []
+    if network == "none" and not secrets:
         return None
-    return f"Access      network: {access['network']} (from the configuration's [workload])"
+    parts = [f"network: {network}"] + ([f"secrets: {', '.join(secrets)}"] if secrets else [])
+    return f"Access      {'; '.join(parts)} (from the configuration's [workload])"
 
 
 def _identity(config: Config) -> str:
@@ -685,6 +699,7 @@ class App:
             key=key,
             max_estimated_cost=options.max_estimated_cost,
             provider_stop_test=options.provider_stop_test,
+            secrets=options.secret,
         )
 
     def show(self, value: dict[str, Any], text: str) -> None:
@@ -752,9 +767,8 @@ class App:
             print(f"blueboxctl: acting as {_identity(self.config)}", file=sys.stderr)
         if not self.config.submitter_identity:
             print(f"blueboxctl: warning: {_WARNINGS['no_submitter_identity']}", file=sys.stderr)
-        if request.network != "none":
-            text = _WARNINGS["workload_network_internet"]
-            print(f"blueboxctl: warning: {text}", file=sys.stderr)
+        for warning in access_warnings(request):
+            print(f"blueboxctl: warning: {_WARNINGS[warning]}", file=sys.stderr)
         try:
             record = lifecycle.submit(request, self.options.out)
         except (Uncertain, ProviderError) as error:

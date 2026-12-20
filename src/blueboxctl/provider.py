@@ -51,6 +51,8 @@ class JobSpec:
     input_volume_mib: int
     work_volume_mib: int
     network: str = "none"  # "internet" only if the configuration's [workload] allows it
+    # (name, secret ID, version): references only. The job mounts each one for the runner.
+    secrets: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)

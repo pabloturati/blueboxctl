@@ -209,6 +209,9 @@ def inside(mounts: dict[str, str]) -> int:
         os.environ["CLOUD_RUN_JOB"] = "x"
     if fault == "marker_inherited":
         os.environ[runner.MARKER] = "1"
+    if fault == "secret_unreadable":  # as if the sandbox's user could not read them
+        for path in Path(mounts[INSIDE_INPUT], runner.SECRETS).glob("*"):
+            path.chmod(0)
     if fault == "killed_inside":
         real = runner.write_status
 

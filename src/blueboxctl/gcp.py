@@ -26,8 +26,11 @@ from .config import (
     HARD_MAX_MEMORY_MIB,
     HARD_MAX_TASKS,
     HARD_MAX_TIMEOUT_S,
+    MAX_SECRETS,
     NETWORKS,
     RUNNER_MARGIN_S,
+    SECRET_ID,
+    SECRET_NAME,
     Config,
 )
 from .errors import (
@@ -50,7 +53,16 @@ from .provider import (
     job_name,
     run_prefix,
 )
-from .runner import HOST_INPUT, HOST_WORK, INPUT_VOLUME, NETWORK_OPTION, TEMPLATE, WORK_VOLUME
+from .runner import (
+    HOST_INPUT,
+    HOST_WORK,
+    INPUT_VOLUME,
+    NETWORK_OPTION,
+    SECRET_FILE,
+    SECRETS_HOST,
+    TEMPLATE,
+    WORK_VOLUME,
+)
 
 if TYPE_CHECKING:
     from google.auth.credentials import Credentials
@@ -69,6 +81,7 @@ REDIRECTS = (
     "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
 )
 QUOTA_PROJECT = "GOOGLE_CLOUD_QUOTA_PROJECT"
+SECRET_MODE = 0o400  # read by the runner only; it copies the value for the sandbox
 
 
 @contextmanager
@@ -104,6 +117,7 @@ def build_job(spec: JobSpec) -> run_v2.Job:
 
     The bucket is mounted for the trusted runner only. The script runs in a container
     made from the sandbox template, which is given the two in-memory volumes at launch.
+    Requested secrets are mounted for the runner too, by reference, one volume each.
     """
 
     def mount(name: str, folder: str, read_only: bool) -> run_v2.Volume:
@@ -137,8 +151,22 @@ def build_job(spec: JobSpec) -> run_v2.Job:
             run_v2.VolumeMount(name="out", mount_path=OUTPUT_MOUNT),
             run_v2.VolumeMount(name=INPUT_VOLUME, mount_path=HOST_INPUT),
             run_v2.VolumeMount(name=WORK_VOLUME, mount_path=HOST_WORK),
+            *(
+                run_v2.VolumeMount(name=f"secret-{name}", mount_path=f"{SECRETS_HOST}/{name}")
+                for name, _, _ in spec.secrets
+            ),
         ],
     )
+    secrets = [
+        run_v2.Volume(
+            name=f"secret-{name}",
+            secret=run_v2.SecretVolumeSource(
+                secret=secret,  # in the job's own project
+                items=[run_v2.VersionToPath(path=SECRET_FILE, version=version, mode=SECRET_MODE)],
+            ),
+        )
+        for name, secret, version in spec.secrets
+    ]
     return run_v2.Job(
         labels=spec.labels,
         launch_stage=launch_stage_pb2.BETA,
@@ -157,6 +185,7 @@ def build_job(spec: JobSpec) -> run_v2.Job:
                     mount("out", "out", False),
                     memory(INPUT_VOLUME, spec.input_volume_mib),
                     memory(WORK_VOLUME, spec.work_volume_mib),
+                    *secrets,
                 ],
                 max_retries=0,
                 timeout=duration_pb2.Duration(seconds=spec.provider_timeout_s),
@@ -192,6 +221,10 @@ def expected_job(spec: JobSpec) -> dict[str, Any]:
                     {"name": "out", "mount_path": "/bluebox/out"},
                     {"name": "sandbox-input", "mount_path": "/bluebox/sandbox-input"},
                     {"name": "sandbox-work", "mount_path": "/bluebox/sandbox-work"},
+                ]
+                + [
+                    {"name": f"secret-{name}", "mount_path": f"/bluebox/secrets/{name}"}
+                    for name, _, _ in spec.secrets
                 ],
             }
         ],
@@ -201,6 +234,16 @@ def expected_job(spec: JobSpec) -> dict[str, Any]:
             {"name": "out", "gcs": bucket("out")},
             {"name": "sandbox-input", "empty_dir": memory(spec.input_volume_mib)},
             {"name": "sandbox-work", "empty_dir": memory(spec.work_volume_mib)},
+        ]
+        + [
+            {
+                "name": f"secret-{name}",
+                "secret": {
+                    "secret": secret,
+                    "items": [{"path": "value", "version": version, "mode": 0o400}],
+                },
+            }
+            for name, secret, version in spec.secrets
         ],
         "max_retries": 0,
         "timeout": f"{spec.provider_timeout_s}s",
@@ -233,6 +276,12 @@ def check_job(job: run_v2.Job, spec: JobSpec) -> None:
         and 1 <= spec.memory_mib <= HARD_MAX_MEMORY_MIB
         and 1 <= spec.provider_timeout_s <= HARD_MAX_TIMEOUT_S + RUNNER_MARGIN_S
         and spec.network in NETWORKS
+        and len(spec.secrets) <= MAX_SECRETS
+        and len({name for name, _, _ in spec.secrets}) == len(spec.secrets)
+        and all(
+            SECRET_NAME.fullmatch(name) and SECRET_ID.fullmatch(secret) and version.isdecimal()
+            for name, secret, version in spec.secrets
+        )
         and re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", spec.image)
         and spec.name == job_name(run_id)
         and spec.prefix == run_prefix(run_id)
@@ -395,7 +444,10 @@ class GoogleProvider:
         check_job(job, spec)
         config = self.config
         configured = (config.image, config.worker_identity, config.bucket, config.workload.network)
-        if (spec.image, spec.worker_identity, spec.bucket, spec.network) != configured:
+        allowed = {(item.name, item.secret, item.version) for item in config.workload.secrets}
+        if (spec.image, spec.worker_identity, spec.bucket, spec.network) != configured or not (
+            set(spec.secrets) <= allowed
+        ):
             raise ProviderError(
                 "unsafe_job", "the job does not match the configuration; it was not sent"
             )

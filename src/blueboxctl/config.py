@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import tomllib
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -58,6 +59,14 @@ _MEMORY = re.compile(r"([0-9]{1,9})(Mi|Gi)")
 # open connections; the runner still refuses to start it if the metadata server or the
 # Google API address answers. See docs/threat-model.md.
 NETWORKS = ("none", "internet")
+# Secrets are named in the configuration, by reference, and requested by that name. A value
+# is never accepted from a request, and never written by this tool.
+MAX_SECRETS = 8
+MAX_SECRET_BYTES = 64 * 1024  # Secret Manager's own limit for one version
+SECRET_NAME = re.compile(r"[a-z]([a-z0-9-]{0,38}[a-z0-9])?")  # also part of a volume name
+SECRET_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
+# A pinned version, never "latest": the plan and the record must say which value it is.
+_SECRET_REF = re.compile(r"projects/([^/]{1,64})/secrets/([^/]{1,255})/versions/([1-9][0-9]{0,9})")
 
 
 @dataclass(frozen=True)
@@ -99,10 +108,28 @@ _POLICY_CEILING: dict[str, int | Decimal] = {
 
 
 @dataclass(frozen=True)
+class SecretRef:
+    """A secret that the owner allows a request to name. A reference, never a value."""
+
+    name: str  # what a request asks for, and the file name that the script reads
+    project: str
+    secret: str  # the secret's ID in Secret Manager
+    version: str  # a pinned version number
+
+    @property
+    def reference(self) -> str:
+        return f"projects/{self.project}/secrets/{self.secret}/versions/{self.version}"
+
+
+@dataclass(frozen=True)
 class Workload:
     """What the script may reach beyond its own files. The defaults reach nothing."""
 
     network: str = "none"
+    secrets: tuple[SecretRef, ...] = ()
+
+    def allowed(self, name: str) -> SecretRef | None:
+        return next((item for item in self.secrets if item.name == name), None)
 
 
 @dataclass(frozen=True)
@@ -169,18 +196,47 @@ def _policy(raw: Any) -> Policy:
     return policy
 
 
-def _workload(raw: Any) -> Workload:
+def _secrets(raw: Any, project: str) -> tuple[SecretRef, ...]:
+    """References only. No message repeats a value, in case a value was written by mistake."""
+    if not isinstance(raw, dict):
+        raise InvalidInput("config_invalid", "[workload.secrets] must be a table")
+    if len(raw) > MAX_SECRETS:
+        raise InvalidInput("config_above_fixed_limit", f"at most {MAX_SECRETS} secrets")
+    found = []
+    for name, value in sorted(raw.items()):
+        if not SECRET_NAME.fullmatch(name):
+            raise InvalidInput(
+                "config_invalid",
+                "a name in [workload.secrets] is not valid: use up to 40 lowercase letters, "
+                "digits and hyphens, starting with a letter",
+            )
+        match = _SECRET_REF.fullmatch(value) if isinstance(value, str) else None
+        if match is None or not SECRET_ID.fullmatch(match[2]):
+            raise InvalidInput(
+                "config_invalid",
+                f"workload secret {name} must be a reference such as "
+                "projects/PROJECT/secrets/SECRET/versions/3 (a version number, not latest)",
+            )
+        if match[1] != project:
+            raise InvalidInput(
+                "config_invalid", f"workload secret {name} must be in the project {project}"
+            )
+        found.append(SecretRef(name, match[1], match[2], match[3]))
+    return tuple(found)
+
+
+def _workload(raw: Any, project: str) -> Workload:
     """The owner's opt-in access for the script. Every key is refused unless known."""
     if not isinstance(raw, dict):
         raise InvalidInput("config_invalid", "[workload] must be a table")
-    if unknown := sorted(set(raw) - {"network"}):
+    if unknown := sorted(set(raw) - {"network", "secrets"}):
         raise InvalidInput("config_unknown_key", f"unknown workload key: {', '.join(unknown)}")
     network = raw.get("network", "none")
     if network not in NETWORKS:
         raise InvalidInput(
             "config_invalid", f"workload network must be one of: {', '.join(NETWORKS)}"
         )
-    return Workload(network=network)
+    return Workload(network=network, secrets=_secrets(raw.get("secrets", {}), project))
 
 
 def parse_config(raw: dict[str, Any]) -> Config:
@@ -209,7 +265,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     return Config(
         **{key: raw[key] for key in patterns if key in raw},
         policy=_policy(raw.get("policy", {})),
-        workload=_workload(raw.get("workload", {})),
+        workload=_workload(raw.get("workload", {}), raw["project"]),
     )
 
 
@@ -286,6 +342,7 @@ class Request:
     # Test-only: the runner stops enforcing its own limit, so the provider must.
     provider_stop_test: bool = False
     network: str = "none"  # from the configuration's [workload], never from the request
+    secrets: tuple[SecretRef, ...] = ()  # named by the request, allowed by the configuration
 
     @property
     def provider_timeout_s(self) -> int:
@@ -294,6 +351,7 @@ class Request:
     @property
     def input_volume_mib(self) -> int:
         size = len(self.script.data) + sum(len(item.data) for item in self.inputs)
+        size += len(self.secrets) * MAX_SECRET_BYTES  # the runner copies them there
         return -(-size // MIB) + VOLUME_SLACK_MIB
 
     @property
@@ -322,8 +380,28 @@ class Request:
         # stays exactly what it was.
         if self.network != "none":
             identity["network"] = self.network
+        if self.secrets:
+            identity["secrets"] = [[item.name, item.reference] for item in self.secrets]
         text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(text.encode()).hexdigest()
+
+
+def choose_secrets(config: Config, names: Sequence[str]) -> tuple[SecretRef, ...]:
+    """Only names that the configuration lists. A refusal never repeats what was asked for:
+    it could be a value given by mistake."""
+    chosen = []
+    for name in names:
+        found = config.workload.allowed(name)
+        if found is None:
+            raise PolicyRefused(
+                "secret_not_allowed",
+                "a requested secret is not named in the configuration's [workload.secrets]; "
+                "a request can only name secrets listed there, never give a value",
+            )
+        chosen.append(found)
+    if len({item.name for item in chosen}) != len(chosen):
+        raise InvalidInput("duplicate_secret", "the same secret is requested twice")
+    return tuple(sorted(chosen, key=lambda item: item.name))
 
 
 def run_totals(request: Request) -> dict[str, int]:
@@ -381,6 +459,7 @@ def build_request(
     key: str,
     max_estimated_cost: str | None = None,
     provider_stop_test: bool = False,
+    secrets: Sequence[str] = (),
 ) -> Request:
     """Validate everything that can be checked before a price or a provider is needed."""
     policy = config.policy
@@ -437,6 +516,7 @@ def build_request(
         cost_limit=cost_limit,
         provider_stop_test=provider_stop_test,
         network=config.workload.network,
+        secrets=choose_secrets(config, secrets),
     )
     check_totals(policy, request)
     needed = request.input_volume_mib + request.work_volume_mib + SCRIPT_MEMORY_MIB

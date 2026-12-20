@@ -47,4 +47,4 @@ def example(name: str) -> LocalFile:
 def connect(folder: Path) -> Provider:
     from .cloud import FakeCloud
 
-    return FakeCloud(folder, mode="spawn", tidy=True)
+    return FakeCloud(folder, mode="spawn", tidy=True, made_up_secrets=True)

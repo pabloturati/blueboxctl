@@ -176,15 +176,17 @@ def _iso(unix: float | None) -> str | None:
 
 
 # What the script may reach. A record from an older version has none of it, which was true.
-NO_ACCESS: dict[str, Any] = {"network": "none"}
+# Secrets appear by name only: never a value, and not even the reference.
+NO_ACCESS: dict[str, Any] = {"network": "none", "secrets": []}
 
 
 def access(request: Request) -> dict[str, Any]:
-    return {"network": request.network}
+    return {"network": request.network, "secrets": [item.name for item in request.secrets]}
 
 
 def access_warnings(request: Request) -> list[str]:
-    return ["workload_network_internet"] if request.network == "internet" else []
+    warnings = ["workload_network_internet"] if request.network == "internet" else []
+    return warnings + (["workload_secrets"] if request.secrets else [])
 
 
 class Lifecycle:
@@ -374,6 +376,8 @@ class Lifecycle:
         }
         if request.network != "none":
             spec["network"] = request.network  # the runner checks it against the job
+        if request.secrets:  # names only; the runner checks them against the job's mounts
+            spec["secrets"] = [item.name for item in request.secrets]
         files["runner.py"] = RUNNER_PATH.read_bytes()
         uploads = {f"in/{name}": data for name, data in files.items()}
         uploads[SPEC_FILE] = json.dumps(spec, sort_keys=True).encode()
@@ -511,6 +515,7 @@ class Lifecycle:
             input_volume_mib=request.input_volume_mib,
             work_volume_mib=request.work_volume_mib,
             network=request.network,
+            secrets=tuple((item.name, item.secret, item.version) for item in request.secrets),
         )
         # Written before the call: after a crash here, the run is treated as maybe sent.
         record = self.ledger.update(run_id, "submitting", submitted_unix=self.clock.now())

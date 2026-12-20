@@ -38,6 +38,7 @@ if __name__ == "__main__":
         (box / name).mkdir(parents=True)
     runner.HOST_INPUT = str(box / runner.INPUT_VOLUME)
     runner.HOST_WORK = str(box / runner.WORK_VOLUME)
+    runner.SECRETS_HOST = str(box / "secrets")  # the provider mounts them there
     runner.LAUNCHER = [sys.executable, "-I", "-m", "blueboxctl.simulator.sandbox"]
     if os.environ.get("FAKE_SANDBOX_FAULT") == "no_launcher":
         runner.LAUNCHER = ["/nonexistent/sandbox"]

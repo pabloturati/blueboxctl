@@ -44,7 +44,12 @@ def save(path: Path, value: dict[str, Any]) -> None:
 
 
 class FakeCloud:
-    """``mode``: "inline" finishes during create; "spawn" runs detached; "manual" waits."""
+    """``mode``: "inline" finishes during create; "spawn" runs detached; "manual" waits.
+
+    Secrets come from a folder that stands for Secret Manager: tests put values there. With
+    ``made_up_secrets``, a secret that is not there gets a made-up value; the command line's
+    ``--simulate`` uses that, so it never needs or reads a real one.
+    """
 
     hurried = False
 
@@ -54,10 +59,12 @@ class FakeCloud:
         mode: str = "inline",
         now: Callable[[], float] = time.time,
         tidy: bool = False,
+        made_up_secrets: bool = False,
     ) -> None:
         self.root = root
         self.mode = mode
         self.tidy = tidy  # remove each task's private folder once it has ended
+        self.made_up_secrets = made_up_secrets
         self.now = now
         self.calls: list[str] = []
         self.faults: dict[str, list[Any]] = {}
@@ -83,6 +90,15 @@ class FakeCloud:
         if error:
             raise error
         return value
+
+    def _secret(self, secret: str, version: str) -> Path:
+        return self.root / "secret-manager" / secret / version
+
+    def put_secret(self, secret: str, version: str, value: bytes) -> None:
+        path = self._secret(secret, version)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_bytes(value)
+        path.chmod(0o600)
 
     def count(self, method: str) -> int:
         log = self.root / "calls.log"
@@ -120,6 +136,9 @@ class FakeCloud:
         name = f"{spec.name}-{EXECUTION_TOKEN}"
 
         def records() -> dict[str, Any]:
+            for alias, secret, version in spec.secrets:
+                if self.made_up_secrets and not self._secret(secret, version).exists():
+                    self.put_secret(secret, version, f"made-up value of {alias}\n".encode())
             # The job comes last: a job without an execution could never be settled.
             save(self._execution(name), {"state": "pending", "created": self.now()})
             save(self._job(spec.name), {"name": spec.name, "labels": spec.labels})
@@ -133,6 +152,11 @@ class FakeCloud:
                 "grace": 10,
                 "tidy": self.tidy,
                 "network": spec.network,
+                # Where each value is kept, never the value: this goes on a command line.
+                "secrets": {
+                    alias: str(self._secret(secret, version))
+                    for alias, secret, version in spec.secrets
+                },
             }
             override = self.root / "timing.json"  # tests shorten the provider's limits
             return plan | (json.loads(override.read_text()) if override.exists() else {})
@@ -306,6 +330,7 @@ def play_provider(plan: dict[str, Any]) -> None:
             ]
             if plan.get("network", "none") != "none":  # as the job's command line says
                 command += ["--network", plan["network"]]
+            mount_secrets(Path(box_of(record, index)), plan.get("secrets", {}))
             running[index] = (
                 subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True),
                 time.time(),
@@ -338,6 +363,16 @@ def play_provider(plan: dict[str, Any]) -> None:
     final = "cancelled" if cancel.exists() else "failed" if any(codes) else "succeeded"
     state |= {"state": final, "completed": time.time(), "tasks": [tasks[i] for i in sorted(tasks)]}
     save(record, state)
+
+
+def mount_secrets(box: Path, secrets: dict[str, str]) -> None:
+    """The job's secret volumes, for the runner only. A missing value is a failed read."""
+    for name, kept in secrets.items():
+        folder = box / "secrets" / name
+        folder.mkdir(parents=True, mode=0o700)
+        with contextlib.suppress(FileNotFoundError):
+            shutil.copyfile(kept, folder / "value")
+            (folder / "value").chmod(0o400)
 
 
 def box_of(record: Path, index: int | str) -> str:
