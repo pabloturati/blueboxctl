@@ -1,0 +1,38 @@
+# Offline tests only: no secrets, no cloud, no publishing.
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx install uv==0.12.3
+      - run: uv sync --frozen --extra gcp
+      - run: uv run --frozen ruff check . && uv run --frozen ruff format --check . && uv run --frozen mypy
+      - run: uv run --frozen pytest
+      - name: Install as a user would, and play one run
+        run: |
+          uv tool install --constraints constraints.txt '.[gcp]'
+          export PATH="$HOME/.local/bin:$PATH"
+          cd "$(mktemp -d)"
+          blueboxctl --version
+          blueboxctl run example:split --tasks 3 --timeout 1m --dry-run
+          blueboxctl run example:split --tasks 3 --timeout 1m --simulate
+          blueboxctl reconcile --simulate
