@@ -63,6 +63,25 @@ def utc_day(unix: float) -> str:
 
 
 LEDGER_FILE = "ledger.db"
+# A pinned policy is checked twice: by this version before it reserves, and by SQLite itself
+# for every new run, so that a version that knows nothing of pinning fails too.
+_PIN_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS pinned_policy BEFORE INSERT ON runs
+WHEN EXISTS (SELECT 1 FROM meta WHERE name = 'pinned_policy')
+  AND json_extract(NEW.data, '$.policy_version')
+      IS NOT (SELECT value FROM meta WHERE name = 'pinned_policy')
+BEGIN
+  SELECT RAISE(ABORT, 'blueboxctl: this ledger is pinned to another policy');
+END
+"""
+
+
+def policy_changed(pinned: str, current: str) -> PolicyRefused:
+    return PolicyRefused(
+        "policy_changed",
+        f"this ledger is pinned to policy {pinned}, and the configuration's [policy] is now "
+        f"{current}",
+    )
 
 
 def missing_ledger(path: Path) -> InvalidInput:
@@ -87,6 +106,7 @@ class Summary:
     install_id: str
     reserved_today: Decimal
     active_runs: int
+    pinned_policy: str | None
 
 
 def read_only(folder: Path, mode: str, now: float) -> Summary | None:
@@ -103,6 +123,7 @@ def read_only(folder: Path, mode: str, now: float) -> Summary | None:
             text = f"{folder} holds the records of {found[0]} runs"
             raise InvalidInput("wrong_state_folder", text)
         (install_id,) = db.execute("SELECT value FROM meta WHERE name = 'install_id'").fetchone()
+        pinned = db.execute("SELECT value FROM meta WHERE name = 'pinned_policy'").fetchone()
         (micros,) = db.execute(
             "SELECT COALESCE(SUM(reserved_micros), 0) FROM runs WHERE day = ?", (utc_day(now),)
         ).fetchone()
@@ -113,7 +134,9 @@ def read_only(folder: Path, mode: str, now: float) -> Summary | None:
         ).fetchone()
     finally:
         db.close()
-    return Summary(str(install_id), Decimal(micros) / 1_000_000, int(active))
+    return Summary(
+        str(install_id), Decimal(micros) / 1_000_000, int(active), pinned and str(pinned[0])
+    )
 
 
 class Ledger:
@@ -175,6 +198,30 @@ class Ledger:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
 
+    @property
+    def pinned_policy(self) -> str | None:
+        row = self.db.execute("SELECT value FROM meta WHERE name = 'pinned_policy'").fetchone()
+        return None if row is None else str(row[0])
+
+    def check_policy(self, current: str) -> None:
+        pinned = self.pinned_policy
+        if pinned is not None and pinned != current:
+            raise policy_changed(pinned, current)
+
+    def pin_policy(self, version: str, *, change: bool) -> bool:
+        """Pin the ledger to one policy. Returns whether the pin changed.
+
+        A different pin is replaced only with ``change``: that is the owner's deliberate step.
+        """
+        with self._write() as db:
+            db.execute("SELECT json_extract('{}', '$.x')")  # fails here if SQLite lacks JSON
+            pinned = self.pinned_policy
+            if pinned is not None and pinned != version and not change:
+                raise policy_changed(pinned, version)
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('pinned_policy', ?)", (version,))
+            db.execute(_PIN_TRIGGER)
+        return pinned != version
+
     def reserved_today(self, now: float) -> Decimal:
         row = self.db.execute(
             "SELECT COALESCE(SUM(reserved_micros), 0) FROM runs WHERE day = ?", (utc_day(now),)
@@ -207,6 +254,7 @@ class Ledger:
                         "key_reused", "this idempotency key belongs to a different request"
                     )
                 return self.get(run_id), False
+            self.check_policy(str(data.get("policy_version")))
             marks = ",".join("?" * len(SLOT_STATES))
             active = db.execute(
                 f"SELECT COUNT(*) FROM runs WHERE state IN ({marks})",  # noqa: S608 - only "?" marks

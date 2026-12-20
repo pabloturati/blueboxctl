@@ -265,6 +265,17 @@ def build_parser() -> Parser:
         "(strict_state = true, or BLUEBOX_STRICT_STATE=1) never creates one by itself.",
     )
     _simulate_option(init, "create the simulated ledger instead")
+    init.add_argument(
+        "--pin-policy",
+        action="store_true",
+        help="pin the ledger to the configuration's current [policy]: from then on, no run "
+        "is reserved under another policy, by this version or an older one",
+    )
+    init.add_argument(
+        "--accept-policy-change",
+        action="store_true",
+        help="with --pin-policy: replace a pin to another policy, on purpose",
+    )
     budget = add(
         "budget",
         "Show the limits, today's reservations and the price table's dates. Reads the "
@@ -352,6 +363,8 @@ _HINTS = {
     "`blueboxctl init`; otherwise set BLUEBOX_STATE to the folder that holds it",
     "state_path_relative": "set BLUEBOX_STATE to an absolute path, so every command uses the "
     "same ledger wherever it starts",
+    "policy_changed": "undo the change to the configuration's [policy], or pin the new one on "
+    "purpose: `blueboxctl init --pin-policy --accept-policy-change`",
 }
 
 
@@ -692,7 +705,8 @@ class App:
         path = options.config or _default_config()
         offline = options.command == "plan" or getattr(options, "dry_run", False)
         named_elsewhere = options.config or os.environ.get("BLUEBOX_CONFIG")
-        if options.command == "init" and not named_elsewhere and not path.exists():
+        pin = getattr(options, "pin_policy", False)
+        if options.command == "init" and not pin and not named_elsewhere and not path.exists():
             return _example_config(simulated=False)  # a ledger needs no configuration
         if offline and not named_elsewhere and not path.exists():
             self.warnings.append(_EXAMPLE_CONFIG)
@@ -958,10 +972,16 @@ class App:
 
     def init(self) -> int:
         """The one command that creates a ledger on purpose. Safe to repeat."""
+        options = self.options
+        if options.accept_policy_change and not options.pin_policy:
+            raise InvalidInput("usage", "--accept-policy-change only goes with --pin-policy")
         self.check_state_path(always=True)
         existed = read_only(self.state, self.mode, self.clock.now()) is not None
         self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         ledger = Ledger(self.state, self.mode)
+        changed = options.pin_policy and ledger.pin_policy(
+            policy_version(self.config.policy), change=options.accept_policy_change
+        )
         path = str(ledger.path)
         data = {
             "schema_version": 1,
@@ -969,9 +989,14 @@ class App:
             "ledger": path,
             "created": not existed,
             "install_id": ledger.install_id,
+            "pinned_policy": ledger.pinned_policy,
+            "pin_changed": changed,
         }
         verb = "Already set up" if existed else "Created"
-        self.show(data, f"{verb}: {path} (install {ledger.install_id})")
+        text = f"{verb}: {path} (install {ledger.install_id})"
+        if ledger.pinned_policy:
+            text += f"\nPinned to policy {ledger.pinned_policy}" + (" (new)" if changed else "")
+        self.show(data, text)
         return EXIT_OK
 
     def budget(self) -> int:
@@ -1002,6 +1027,7 @@ class App:
                 "exists": found is not None,
                 "install_id": found.install_id if found else None,
                 "strict": self.strict,
+                "pinned_policy": found.pinned_policy if found else None,
             },
             "today_utc": utc_day(now),
             "reserved_today_usd": str(reserved),

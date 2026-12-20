@@ -90,6 +90,7 @@ Read 2026-12-18 in the official documentation (links below). "Observed" means se
 | The worker identity is misused by changed runner code | The identity reaches one bucket only | It can change other runs' files in that bucket. The runner file is not signed. Use one run at a time if that matters |
 | The daily limit is avoided | – | It is per computer and per state folder. It guards against accidents, not against the operator |
 | A lost or moved ledger starts a new daily budget | With strict state, live commands refuse a missing ledger and a relative state folder; only `init` creates one | Off by default. Strict state catches accidents, such as another working folder or an unset variable. Whoever can delete the ledger can also run `init` |
+| The configuration's limits are raised by mistake | With a pinned policy, `plan` and `run` refuse a `[policy]` other than the pinned one, and the ledger refuses such a run from older versions too | Off by default. Whoever can run `init --pin-policy --accept-policy-change`, or edit the ledger, can change the pin |
 | A simulation touches something real | Its own ledger, made-up names, and no Google client. Run names of the two modes are refused by the other one. Your own script needs `--trust-script` | With that option the script runs on your computer, as you, with no isolation. See [Offline modes](offline-modes.md) |
 | Logs reveal data | Reports do not include secrets | Whatever the script prints goes to Cloud Logging and stays for the project's retention time |
 

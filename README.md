@@ -215,6 +215,8 @@ To make that a refusal instead, turn on strict state, with `strict_state = true`
 
 Create the ledger once, on purpose, with `blueboxctl init`. It refuses a relative path, and it is safe to repeat: it reports whether it created the ledger and the install ID. Simulated runs are never strict. Older versions of `blueboxctl` refuse a configuration with `strict_state`.
 
+To also hold the limits still, pin the ledger to the configuration's current `[policy]` with `blueboxctl init --pin-policy`. From then on, `plan` and `run` refuse with `policy_changed` (exit 3) while the `[policy]` differs, before any sign-in. Changing the pin is a separate, deliberate step: `blueboxctl init --pin-policy --accept-policy-change`. The ledger itself enforces the pin for every new run, so an older version of `blueboxctl` with another policy fails too (an internal error, before anything is uploaded); with the same policy it works. Pinning needs a SQLite with JSON functions, as in current Python builds.
+
 ### Fixed limits
 
 A `[policy]` can change the defaults, up to the fixed ceilings and never above them.
@@ -359,7 +361,7 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 
 Each row of `list --json` has `run_id`, `state`, `workload`, `reserved_usd`, `created` (UTC, ISO 8601), `idempotency_key` and `labels`. A run recorded by an older version has `null` and `{}` for the last two.
 
-`budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version` and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created` and `install_id`.
+`budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`, `pinned_policy`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version` and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created`, `install_id`, `pinned_policy` and `pin_changed`.
 
 ## Writing a script
 

@@ -217,6 +217,8 @@ class Lifecycle:
     # --- planning: no provider access -------------------------------------------------
 
     def price(self, request: Request) -> Estimate:
+        """Also the first check of a pinned policy, before any client is made."""
+        self.ledger.check_policy(policy_version(self.config.policy))
         today: date = datetime.fromtimestamp(self.clock.now(), UTC).date()
         prices: Prices = load_prices(
             self.price_table, self.config.region, today, self.config.policy.price_max_age_days

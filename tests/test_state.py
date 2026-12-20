@@ -227,6 +227,7 @@ def test_budget_without_a_ledger_creates_nothing(terminal: Terminal) -> None:
         "exists": False,
         "install_id": None,
         "strict": False,
+        "pinned_policy": None,
     }
     policy = Policy()
     assert data["reserved_today_usd"] == "0"
