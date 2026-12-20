@@ -68,3 +68,15 @@ Ten runs, 2026-12-16, `us-central1`. A few observations are not a guarantee. The
 | A31, CPU speed per task is uniform | **Nearly, so far.** The contract promises only "variable CPU platforms". Over 184 tasks on 4 models, medians were 8.3 to 8.5 million steps per second, and single tasks 7.8 to 8.9. The wider spread noted in the first study came mostly from uneven work |
 
 **Price recheck, 2026-12-18:** the official Cloud Run, Cloud Storage and VPC network pricing pages were read again, and every amount in `prices.json` is unchanged (storage per GiB-month is derived from the hourly price). The bill of the first study agrees with the cost computed from task time to within 1%. None of these pages shows an effective date, so `as_of` is the date of the check.
+
+## Opt-in access, not checked live
+
+Added 2026-12-20 for the configuration's `[workload]` table. **No assumption here has been checked on Google Cloud.** Each was read in the documentation, or inferred from it, and the code was tested against the simulator only. Each row names the smallest live check that would settle it. None has been run, and each would be a paid run that needs the owner's approval.
+
+| # | Assumption | Basis | Smallest live check | If wrong |
+| --- | --- | --- | --- | --- |
+| A32 | `sandbox run --allow-egress` lets the sandbox open outbound connections, and changes nothing else about the template session, its mounts or `exec` | Flag documented ("Allow outbound network egress"); the rest **unverified** | One job, 1 task, 1 vCPU, `--timeout 1m`, network on, with a script that opens and closes one connection to a public address and prints whether it worked | `sandbox_failed`, or a script without internet. Runs without the network are not affected |
+| A33 | With `--allow-egress`, the sandbox still cannot reach the metadata server (169.254.169.254) | **Unknown.** Documented: sandboxes have no access to it "by default", and egress "exposes VPC/external endpoints reachable by the host". The metadata server is reachable by the host | The same job. The runner's check reports it: `isolation_failed`, "the metadata server is reachable", means wrong | Every run with the network on ends as `isolation_failed` before the script starts. The tool fails closed; using the network would then need a different design, which is the owner's decision |
+| A34 | With `--allow-egress`, the Google API address 199.36.153.8 does not answer | **Unverified** | The same job | As A33. Reaching a Google API without a token is not a credential, so relaxing this one check could be considered; it is not relaxed now |
+| A35 | The IPv6 metadata address that Compute Engine documents (fd20:ce::254) does not answer in the sandbox, or does not exist there | **Unverified**; not documented for Cloud Run | The same job | As A33 |
+| A36 | The runner's extra command-line words (`--network internet`) reach the container unchanged | The job's `args` field, as for the existing arguments | The same job | The runner refuses unknown arguments and writes no result; the run fails |

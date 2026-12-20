@@ -39,3 +39,9 @@ max_output_mib = 10                     # per task; default 50
 # max_estimated_cost_per_run_usd = "0.50"   # at most 5. Refusal thresholds on estimates,
 # max_estimated_cost_per_day_usd = "2.00"   # at most 20. Not caps on the bill
 # price_max_age_days = 30
+
+# Optional, and OFF unless you remove the comment marks. Each setting takes away part of the
+# isolation, for every run of this configuration. Read docs/threat-model.md first. Not tested
+# on Google Cloud yet. Older versions of blueboxctl refuse a configuration with this table.
+# [workload]
+# network = "internet"                  # default "none": the script reaches nothing

@@ -92,6 +92,32 @@ Read 2026-12-18 in the official documentation (links below). "Observed" means se
 | A simulation touches something real | Its own ledger, made-up names, and no Google client. Run names of the two modes are refused by the other one. Your own script needs `--trust-script` | With that option the script runs on your computer, as you, with no isolation. See [Offline modes](offline-modes.md) |
 | Logs reveal data | Reports do not include secrets | Whatever the script prints goes to Cloud Logging and stays for the project's retention time |
 
+## Opt-in access, not checked live
+
+Everything above describes the default, which these settings do not change. The owner can give the script more, in the configuration's `[workload]` table. It then applies to every run of that configuration. A request cannot ask for it, and older versions of the tool refuse such a configuration. **None of this has run on Google Cloud.** It was tested against the simulator and a fake sandbox launcher, which isolate nothing. The provider facts it relies on are listed as unverified in [provider-assumptions.md](provider-assumptions.md#opt-in-access-not-checked-live).
+
+### Network (`network = "internet"`)
+
+| | |
+| --- | --- |
+| What changes | The runner starts the sandbox with `--allow-egress`. Google documents that this "disables network isolation and exposes VPC/external endpoints reachable by the host" |
+| What the runner still checks | Before every script: the metadata server (169.254.169.254, and the IPv6 address that Compute Engine documents) and the Google API address (199.36.153.8) must not answer. The script never starts if one does, and the run ends as `isolation_failed`. The other checks stay: the runner's folders, its environment and the read-only inputs |
+| Why the metadata server matters | It hands out the worker identity's token. With that token, a process can read and change every run's files in the bucket |
+| What Google does not say | Whether a sandbox with egress can reach the metadata server. The documentation only says that sandboxes have no access to it *by default*. If it can, every run with the network on fails before the script runs. Accepting the token in the sandbox instead would be a separate decision, and it is not offered |
+| What is not limited | Where the script connects and what it sends. Anything it can read, its inputs included, can leave. Its traffic is not in the estimate and not under any limit of this tool |
+| What the job says | The network mode is in the job's own command line, not only in the bucket. The runner refuses to start if the two differ, so a changed file in the bucket cannot turn the network on |
+
+The check is a check, not proof: it opens a connection to three addresses and closes it. Like the default check, it does not show that a determined script cannot find another way.
+
+### Scenarios with the network on
+
+| What goes wrong | What limits it | What remains |
+| --- | --- | --- |
+| The script sends data out | Nothing: the owner allowed it | Anything the script can read can leave |
+| The script uses the network heavily | Nothing in this tool | The cost of that traffic, outside the estimate |
+| The script tries to get the worker's token | The check before the script, if the metadata server answers at that moment | The check is not a provider guarantee |
+| A changed specification in the bucket asks for the network | The runner compares it with the job's command line | – |
+
 ## Supply chain
 
 - The tool itself has no dependency. Real runs use three Google client libraries and what they need. Exact tested versions and hashes are in `uv.lock`.
@@ -104,6 +130,7 @@ Read 2026-12-18 in the official documentation (links below). "Observed" means se
 - Google's isolation between customers.
 - The contents of the container image.
 - Real cloud runs started from Linux (only the offline modes and tests are checked there), and Windows computers.
+- Every [opt-in access](#opt-in-access-not-checked-live) setting, on Google Cloud.
 - Behaviour on accounts, regions or machine sizes other than those in the study.
 
 ## Sources

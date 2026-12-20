@@ -53,7 +53,7 @@ With `--tasks`, every task gets the same script and is told which slice is its o
 
 ## What it does not do
 
-- **Cap your bill.** Limits work on estimates. The estimate leaves out internet traffic if the sandbox ever failed to block it, log lines that Google writes about the sandbox, and anything else in the project.
+- **Cap your bill.** Limits work on estimates. The estimate leaves out internet traffic if the sandbox ever failed to block it, log lines that Google writes about the sandbox, and anything else in the project. With the [opt-in network](#opt-in-access-for-the-script), it also leaves out all of the script's internet traffic.
 - **Make untrusted code safe.** The sandbox passed one set of checks here, which is not proof. See the [threat model](docs/threat-model.md).
 - **Share a budget.** Daily limits work on one machine.
 - Install packages, build images, use GPUs or run services. Run more than 4 tasks at once, unless your configuration [explicitly allows it](#more-than-4-tasks).
@@ -265,6 +265,20 @@ Measured on one script, one laptop and one region, in December 2026. Medians, fr
 
 These are a few runs, not a promise, and a faster local computer beat both. All numbers are in [Benchmarks](docs/benchmarks.md). To repeat them, see `workloads/` and `experiments/local_baseline.py`.
 
+### Opt-in access for the script
+
+**Not tested on Google Cloud.** These settings were tested against the simulator only. They rest on [provider assumptions](docs/provider-assumptions.md#opt-in-access-not-checked-live) that a live check still has to confirm.
+
+By default the script has no internet and no credentials, and nothing in this section changes that. The owner can turn the following on in the configuration. It then applies to every run of that configuration, and to no other. A request cannot turn it on. Older versions of `blueboxctl` refuse a configuration that has a `[workload]` table.
+
+```toml
+[workload]
+network = "internet"   # default "none"
+```
+
+- **`network = "internet"`** lets the script open connections. The sandbox's network isolation is off for these runs. Before every script, the runner still checks that the metadata server and the Google API address do not answer, and does not start the script if one does: that is where a process would get the worker's token. This is a check before the script, not a guarantee from Google. Google does not document whether a sandbox with the network on can reach the metadata server.
+- **Its internet traffic is not bounded** by the estimate or by any limit here. `plan` shows the setting and a warning, and the report and the record of each run say what it was allowed. See the [threat model](docs/threat-model.md#opt-in-access-not-checked-live).
+
 ### When things go wrong
 
 | Situation | What to do |
@@ -320,6 +334,8 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 `outputs.verified` is true only if every task left a valid result and every file matched. A run that failed or was cancelled can have `false` there and still be fully cleaned up.
 
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
+
+`access` says what the script was allowed to reach: `network` is `none` or `internet` (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none`, which was true then. `plan --json` has the same field.
 
 ## Writing a script
 

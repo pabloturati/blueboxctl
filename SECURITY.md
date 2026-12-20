@@ -18,6 +18,7 @@ What it protects, and where that stops: [docs/threat-model.md](docs/threat-model
 - **Without `submitter_identity` in the configuration,** the tool acts with all the rights of your own Google sign-in. It warns about this. See [How BlueBox signs in](docs/authentication.md).
 - **`--simulate` isolates nothing.** With `--trust-script`, your script runs as a normal program on your computer, as you. It gets a clean environment and a time limit, but it can read your files and use the network.
 - **Zero retries is not a strict promise** that a task can never run twice.
+- **Opt-in access is not tested on Google Cloud.** A configuration's `[workload]` table can let the script reach the internet. That takes away part of the isolation, for every run of that configuration, and its traffic is not bounded by the estimate. Leave it out unless you need it. See [the threat model](docs/threat-model.md#opt-in-access-not-checked-live).
 
 ## Stop and clean up
 
