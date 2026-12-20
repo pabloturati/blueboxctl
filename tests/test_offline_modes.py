@@ -392,8 +392,9 @@ def test_a_killed_simulator_is_settled_by_the_next_command(user: User, folder: s
 
 
 def command_of(pid: int) -> str:
-    found = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
-    return found.stdout
+    # Without -ww, ps on Linux may cut the line at 80 characters.
+    command = ["ps", "-ww", "-o", "command=", "-p", str(pid)]
+    return subprocess.run(command, capture_output=True, text=True).stdout
 
 
 @pytest.mark.parametrize(("ending", "code"), [("", 0), ("time.sleep(60)", 11)])
