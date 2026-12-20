@@ -142,6 +142,9 @@ class Config:
     submitter_identity: str | None = None
     policy: Policy = Policy()
     workload: Workload = Workload()
+    # Live commands refuse a missing ledger or a relative state folder, instead of starting
+    # a new, empty budget. Also turned on by BLUEBOX_STRICT_STATE=1.
+    strict_state: bool = False
     simulated: bool = False  # never read from a file; see simulator/__init__.py
 
 
@@ -242,6 +245,7 @@ def _workload(raw: Any, project: str) -> Workload:
 def parse_config(raw: dict[str, Any]) -> Config:
     required = {"project", "region", "bucket", "worker_identity", "image"}
     known = required | {"schema_version", "submitter_identity", "policy", "workload"}
+    known |= {"strict_state"}
     if unknown := sorted(set(raw) - known):
         raise InvalidInput("config_unknown_key", f"unknown config key: {', '.join(unknown)}")
     if not _is_int(raw.get("schema_version")) or raw["schema_version"] != 1:
@@ -262,10 +266,13 @@ def parse_config(raw: dict[str, Any]) -> Config:
         if not isinstance(raw[key], str) or not pattern.fullmatch(raw[key]):
             hint = " (pin it by digest: name:tag@sha256:...)" if key == "image" else ""
             raise InvalidInput("config_invalid", f"{key} is not valid{hint}")
+    if not isinstance(raw.get("strict_state", False), bool):
+        raise InvalidInput("config_invalid", "strict_state must be true or false")
     return Config(
         **{key: raw[key] for key in patterns if key in raw},
         policy=_policy(raw.get("policy", {})),
         workload=_workload(raw.get("workload", {}), raw["project"]),
+        strict_state=raw.get("strict_state", False),
     )
 
 

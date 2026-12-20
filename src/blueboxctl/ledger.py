@@ -62,13 +62,77 @@ def utc_day(unix: float) -> str:
     return datetime.fromtimestamp(unix, UTC).date().isoformat()
 
 
+LEDGER_FILE = "ledger.db"
+
+
+def missing_ledger(path: Path) -> InvalidInput:
+    return InvalidInput(
+        "ledger_missing",
+        f"there is no ledger at {path}, and strict state never starts a new one",
+    )
+
+
+def _initialised(db: sqlite3.Connection) -> bool:
+    try:
+        row = db.execute("SELECT value FROM meta WHERE name = 'install_id'").fetchone()
+    except sqlite3.DatabaseError:
+        return False
+    return row is not None
+
+
+@dataclass(frozen=True)
+class Summary:
+    """What ``budget`` shows, read without a write lock and without writing."""
+
+    install_id: str
+    reserved_today: Decimal
+    active_runs: int
+
+
+def read_only(folder: Path, mode: str, now: float) -> Summary | None:
+    """None if there is no ledger. Never creates or changes a file, not even a journal."""
+    path = folder / LEDGER_FILE
+    if not path.is_file():
+        return None
+    db = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=30)
+    try:
+        if not _initialised(db):
+            return None
+        found = db.execute("SELECT value FROM meta WHERE name = 'mode'").fetchone()
+        if found is not None and found[0] != mode:
+            text = f"{folder} holds the records of {found[0]} runs"
+            raise InvalidInput("wrong_state_folder", text)
+        (install_id,) = db.execute("SELECT value FROM meta WHERE name = 'install_id'").fetchone()
+        (micros,) = db.execute(
+            "SELECT COALESCE(SUM(reserved_micros), 0) FROM runs WHERE day = ?", (utc_day(now),)
+        ).fetchone()
+        marks = ",".join("?" * len(SLOT_STATES))
+        (active,) = db.execute(
+            f"SELECT COUNT(*) FROM runs WHERE state IN ({marks})",  # noqa: S608 - only "?" marks
+            SLOT_STATES,
+        ).fetchone()
+    finally:
+        db.close()
+    return Summary(str(install_id), Decimal(micros) / 1_000_000, int(active))
+
+
 class Ledger:
-    def __init__(self, folder: Path, mode: str = "live") -> None:
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    def __init__(self, folder: Path, mode: str = "live", *, create: bool = True) -> None:
+        """``create=False`` (strict state) opens only a ledger that was set up before."""
         self.folder = folder
-        self.path = folder / "ledger.db"
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        self.path = folder / LEDGER_FILE
+        if create:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        else:
+            try:
+                os.close(os.open(self.path, os.O_RDWR | os.O_NOFOLLOW))
+            except OSError:
+                raise missing_ledger(self.path) from None
         self.db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        if not create and not _initialised(self.db):
+            self.db.close()
+            raise missing_ledger(self.path)
         with self._write() as db:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():

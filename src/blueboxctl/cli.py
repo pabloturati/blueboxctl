@@ -12,7 +12,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -30,6 +30,7 @@ from .config import (
     Request,
     build_request,
     load_config,
+    policy_version,
 )
 from .errors import (
     EXIT_CLEANUP,
@@ -50,7 +51,7 @@ from .errors import (
     Uncertain,
 )
 from .estimate import packaged_table
-from .ledger import Ledger, Record
+from .ledger import LEDGER_FILE, Ledger, Record, missing_ledger, read_only, utc_day
 from .lifecycle import (
     Clock,
     Lifecycle,
@@ -249,6 +250,18 @@ def build_parser() -> Parser:
     )
     setup = add("setup", "Print the owner's one-time setup commands. Never runs them.")
     setup.add_argument("--print", action="store_true", required=True)
+    init = add(
+        "init",
+        "Create the local ledger on purpose, once per state folder. Strict state "
+        "(strict_state = true, or BLUEBOX_STRICT_STATE=1) never creates one by itself.",
+    )
+    _simulate_option(init, "create the simulated ledger instead")
+    budget = add(
+        "budget",
+        "Show the limits, today's reservations and the price table's dates. Reads the "
+        "ledger only: contacts nothing, writes nothing, creates nothing.",
+    )
+    _simulate_option(budget, "show the simulated ledger instead")
     return parser
 
 
@@ -326,6 +339,10 @@ _HINTS = {
     "identity has the roles from `blueboxctl setup --print`",
     "provider_unclear": "the network or the provider did not answer. If this computer slept "
     "or went offline, the cloud run is not affected; repeat the command when it is back",
+    "ledger_missing": "if this is the right state folder, create its ledger on purpose with "
+    "`blueboxctl init`; otherwise set BLUEBOX_STATE to the folder that holds it",
+    "state_path_relative": "set BLUEBOX_STATE to an absolute path, so every command uses the "
+    "same ledger wherever it starts",
 }
 
 
@@ -367,6 +384,14 @@ def _with_options(text: str, options: str) -> str:
 def _home(variable: str, fallback: str) -> Path:
     value = os.environ.get(variable)
     return Path(value) if value else Path.home() / fallback
+
+
+def _strict_from_environment() -> bool:
+    """BLUEBOX_STRICT_STATE can only turn strict state on. Anything unclear is refused."""
+    value = os.environ.get("BLUEBOX_STRICT_STATE", "")
+    if value not in ("", "0", "1"):
+        raise InvalidInput("usage", "BLUEBOX_STRICT_STATE must be 1, 0 or empty")
+    return value == "1"
 
 
 def _default_config() -> Path:
@@ -654,14 +679,36 @@ class App:
         path = options.config or _default_config()
         offline = options.command == "plan" or getattr(options, "dry_run", False)
         named_elsewhere = options.config or os.environ.get("BLUEBOX_CONFIG")
+        if options.command == "init" and not named_elsewhere and not path.exists():
+            return _example_config(simulated=False)  # a ledger needs no configuration
         if offline and not named_elsewhere and not path.exists():
             self.warnings.append(_EXAMPLE_CONFIG)
             return _example_config(simulated=False)
         return load_config(path)
 
-    def lifecycle(self, provider: bool = True) -> Lifecycle:
+    @property
+    def strict(self) -> bool:
+        """Live only: a simulated ledger is created as before."""
+        wanted = self.config.strict_state or _strict_from_environment()
+        return wanted and not self.simulated
+
+    def check_state_path(self, always: bool = False) -> None:
+        if (always or self.strict) and not self.state.is_absolute():
+            raise InvalidInput(
+                "state_path_relative",
+                f"the state folder {self.state} is a relative path, so its ledger would "
+                "depend on the folder this command starts in",
+            )
+
+    def open_ledger(self) -> Ledger:
+        if self.strict:
+            self.check_state_path()
+            return Ledger(self.state, self.mode, create=False)
         self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        ledger = Ledger(self.state, self.mode)
+        return Ledger(self.state, self.mode)
+
+    def lifecycle(self, provider: bool = True) -> Lifecycle:
+        ledger = self.open_ledger()  # before any client: strict state refuses here
         return Lifecycle(
             self.config,
             ledger,
@@ -889,6 +936,81 @@ class App:
     def setup(self) -> int:
         text = setup_text(self.config)
         self.show({"schema_version": 1, "executed": False, "script": text}, text)
+        return EXIT_OK
+
+    def init(self) -> int:
+        """The one command that creates a ledger on purpose. Safe to repeat."""
+        self.check_state_path(always=True)
+        existed = read_only(self.state, self.mode, self.clock.now()) is not None
+        self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ledger = Ledger(self.state, self.mode)
+        path = str(ledger.path)
+        data = {
+            "schema_version": 1,
+            "mode": self.mode,
+            "ledger": path,
+            "created": not existed,
+            "install_id": ledger.install_id,
+        }
+        verb = "Already set up" if existed else "Created"
+        self.show(data, f"{verb}: {path} (install {ledger.install_id})")
+        return EXIT_OK
+
+    def budget(self) -> int:
+        """Read-only: no client, no lock, no write, and no ledger is created."""
+        self.check_state_path()
+        now = self.clock.now()
+        found = read_only(self.state, self.mode, now)
+        if found is None and self.strict:
+            raise missing_ledger(self.state / LEDGER_FILE)
+        policy = self.config.policy
+        reserved = found.reserved_today if found else Decimal(0)
+        left = max(Decimal(0), policy.max_estimated_cost_per_day_usd - reserved)
+        as_of = date.fromisoformat(packaged_table()["as_of"])
+        today = datetime.fromtimestamp(now, UTC).date()
+        until = as_of + timedelta(days=policy.price_max_age_days)
+        usable = -1 <= (today - as_of).days <= policy.price_max_age_days
+        active = found.active_runs if found else 0
+        path = str(self.state / LEDGER_FILE)
+        limits = {
+            name: str(value) if isinstance(value, Decimal) else value
+            for name, value in vars(policy).items()
+        }
+        data = {
+            "schema_version": 1,
+            "mode": self.mode,
+            "ledger": {
+                "path": path,
+                "exists": found is not None,
+                "install_id": found.install_id if found else None,
+                "strict": self.strict,
+            },
+            "today_utc": utc_day(now),
+            "reserved_today_usd": str(reserved),
+            "remaining_today_usd": str(left),
+            "active_runs": active,
+            "limits": limits,
+            "policy_version": policy_version(policy),
+            "prices": {
+                "as_of": as_of.isoformat(),
+                "max_age_days": policy.price_max_age_days,
+                "usable_until": until.isoformat(),
+                "usable": usable,
+            },
+        }
+        place = f"{path} (install {found.install_id})" if found else f"{path} (not created yet)"
+        text = "\n".join(
+            [
+                f"Ledger      {place}{'; strict' if self.strict else ''}",
+                f"Today       ${reserved} reserved of ${policy.max_estimated_cost_per_day_usd} "
+                f"(UTC {utc_day(now)}); ${left} left",
+                f"Active      {active} of {policy.max_active_runs} runs",
+                f"Per run     at most ${policy.max_estimated_cost_per_run_usd} estimated",
+                f"Prices      dated {as_of}, usable until {until}"
+                + ("" if usable else " (STALE: runs are refused)"),
+            ]
+        )
+        self.show(data, text)
         return EXIT_OK
 
 

@@ -20,6 +20,10 @@ submitter_identity = "bluebox-submitter@my-bluebox-lab.iam.gserviceaccount.com"
 # python:3.12.13-slim, multi-platform digest read from Docker Hub on 2026-12-16
 image = "python:3.12.13-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36"
 
+# Optional: live commands refuse a missing ledger or a relative BLUEBOX_STATE, instead of
+# starting a new daily budget. Create the ledger once with `blueboxctl init`.
+# strict_state = true
+
 # Optional. No value can go above the tool's fixed limits
 # (4 vCPU, 16 GiB, 32 tasks, 60 minutes). max_tasks x max_active_runs can be 32 at most.
 # The defaults are shown in comments.

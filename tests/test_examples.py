@@ -24,6 +24,21 @@ def test_example_config_is_valid_and_synthetic() -> None:
     assert set(raw["policy"]) == {"max_active_runs", "max_output_mib"}
 
 
+def test_the_optional_settings_in_the_example_configuration_are_valid() -> None:
+    """With the comment marks removed, the commented examples must parse as they are."""
+    text = (EXAMPLES / "config.example.toml").read_text()
+    for line in ("# strict_state = true", "# [workload]", "# network = ", "# [workload.secrets]",
+                 "# api = "):  # fmt: skip
+        assert line in text
+        text = text.replace(line, line.removeprefix("# "))
+    config = parse_config(tomllib.loads(text))
+    assert config.strict_state is True
+    assert config.workload.network == "internet"
+    assert [item.reference for item in config.workload.secrets] == [
+        "projects/my-bluebox-lab/secrets/api-token/versions/3"
+    ]
+
+
 def test_demo_script_runs_and_splits_its_input(bench: Bench) -> None:
     request = build_request(
         bench.config,
