@@ -397,11 +397,35 @@ def test_two_cancels_at_once_settle_it_once(bench: Bench) -> None:
     for thread in threads:
         thread.join(timeout=60)
     assert errors == []
-    assert results == ["closed", "closed"]
+    # The second may return while the first is still cleaning up, as for any run whose
+    # compute is known not to run: `cancel` then has nothing to stop.
+    assert "closed" in results
+    assert set(results) <= {"closed", "cleaning"}
+    assert record_of(bench, run_id).state == "closed"
     assert bench.cloud.count("delete_job") == 1
     reserved = record_of(bench, run_id).reserved_usd
     assert ledger_of(bench).reserved_today(bench.clock.now()) == reserved
     assert active(bench) == 0
+
+
+def test_a_job_deleted_by_another_command_meanwhile_is_not_a_refusal(bench: Bench) -> None:
+    """The other command deleted the job and has not yet closed the run."""
+    run_id = unstartable(bench)
+    after_the_start_window(bench, run_id)
+    real = bench.cloud.delete_job
+
+    def gone_meanwhile(job: str, execution: str) -> None:
+        found = bench.cloud.get_job(job)
+        assert found is not None
+        real(found)
+        raise REFUSED_CANCEL
+
+    bench.cloud.cancel_execution = gone_meanwhile  # type: ignore[method-assign]
+    record = bench.lifecycle().cancel(run_id)  # no FailedPrecondition, and nothing deleted
+    assert bench.cloud.count("delete_job") == 1, "only the other command deleted"
+    assert record.state == "held"
+    assert "provider_status_missing" in record.data["warnings"]
+    assert next_command(record) == f"blueboxctl reconcile {run_id} --discard-outputs"
 
 
 # --- the command line ---------------------------------------------------------------------------

@@ -791,12 +791,17 @@ class Lifecycle:
             for attempt in range(REFUSED_CANCEL_LOOKS):
                 if attempt:
                     self.clock.sleep(POLL_S)
-                record, execution, _ = self.refresh(self.ledger.get(record.run_id))
+                record, execution, found = self.refresh(self.ledger.get(record.run_id))
                 ended = execution is not None and not execution.active
                 # `record.done`: another command has settled it meanwhile.
                 if ended or record.done or record.data.get("cancel_sent"):
                     self._may_cancel_again = False
                     self.progress("the provider refused: the run is already stopping or ended")
+                    return record
+                if found is None:
+                    # Its job is not listed: another command may be settling it. The watch
+                    # looks again, and only several such answers in a row count as gone.
+                    self.progress("the provider refused, and the run's job is not listed now")
                     return record
             # Refused because of its state, while nothing of it has started: the provider will
             # not cancel it, and has not started it. See _withdraw for how it is settled.
