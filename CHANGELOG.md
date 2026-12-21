@@ -24,7 +24,8 @@ Not released yet. A first candidate would be `0.3.0rc1`. With the defaults, a ru
 
 ### Changed
 
-- A run interrupted after it was recorded as never started, but before its files were deleted, is now cleaned up by the next `fetch`, `cancel` or `reconcile`, instead of being held.
+- A run interrupted after it was recorded as never started, but before its files were deleted, is now cleaned up by the next `fetch`, `cancel` or `reconcile`, instead of being held. So is one that a `fetch` was already watching.
+- A single "not found" for the job just before a never-started run's deletion now stops the settlement (exit 20 `job_not_seen`); nothing is deleted or recorded, and the run keeps its slot. A run that a development build recorded as never started while its job still existed takes its slot back and is settled again by `cancel`.
 - Ledger errors are named for what they are (`ledger_missing`, `ledger_corrupt`, `ledger_unreadable`, `ledger_is_link`); `budget` fails with them instead of showing an empty budget.
 
 ### Known limits
@@ -34,5 +35,6 @@ Not released yet. A first candidate would be `0.3.0rc1`. With the defaults, a ru
 - **Secrets and the script's own user.** File modes keep other users out, not the script's own user and the processes it starts. In the one live check, the script ran as user ID 0 in the sandbox. With the network on, a secret can leave.
 - **The sandbox is a Cloud Run Preview feature.** It may not be available to every account or region, and its isolation passed a few checks, which is not proof.
 - **A never-started run is settled with this computer's clock.** Keep it set correctly.
+- **A job reported missing frees its slot.** After five "not found" answers in a row for a run's job, the run is held with `compute_state` `unknown` and stops counting as an active run. The reservation is kept, so the daily limit holds; if the answers were wrong and the job still exists, only the active-run limit could be exceeded. Unchanged since 0.2.0; see [P14](docs/provider-assumptions.md#a-job-that-the-provider-reports-missing-p14).
 - **The checks of the ledger bind one computer.** A plain file copy of a ledger carries no mark; at a hand-over, take the submitter identity away from the old computer.
 - **Live evidence.** The opt-in access and the never-started case were checked live once, on development builds, in one project and one region; see [provider assumptions](docs/provider-assumptions.md#first-live-check-december-2026). Later changes, including the network-access label, were tested offline only.

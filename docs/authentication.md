@@ -18,7 +18,7 @@ This is only about **live** commands. `--dry-run`, `plan`, `setup --print` and `
 | **Worker**, a service account | The runner, the trusted code around your script | Read and write files in the one bucket |
 | **Your script** | Your work, in the sandbox | Nothing in Google Cloud. By default it has no credentials: it gets no token, and the runner checks before every script that the metadata server, which hands them out, does not answer |
 
-That table is the default. The configuration's [opt-in access](../README.md#opt-in-access-for-the-script) can change two rows, as below. Neither has been tested on Google Cloud.
+That table is the default. The configuration's [opt-in access](../README.md#opt-in-access-for-the-script) can change two rows, as below. Both were checked live only once, on a development build; see [provider assumptions](provider-assumptions.md#first-live-check-december-2026).
 
 ## What happens in a live run
 
