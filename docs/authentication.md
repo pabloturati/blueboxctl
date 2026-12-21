@@ -131,7 +131,7 @@ This also signs out every other program that uses the same sign-in. It does not 
 
 ## Secrets for the script
 
-Only if the configuration's `[workload.secrets]` lists them, and only those a request names with `--secret`. Not tested on Google Cloud.
+Only if the configuration's `[workload.secrets]` lists them, and only those a request names with `--secret`. Checked live once, with made-up values; see [provider assumptions](provider-assumptions.md#first-live-check-december-2026).
 
 | Who | What changes |
 | --- | --- |

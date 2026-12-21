@@ -47,6 +47,7 @@ only-include = [
   "docs/provider-assumptions.md",
   "docs/threat-model.md",
   "README.md",
+  "CHANGELOG.md",
   "SECURITY.md",
   "constraints.txt",
   "LICENSE",

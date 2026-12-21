@@ -6,7 +6,7 @@ Run one Python script on short-lived Google Cloud compute. See the estimate firs
 
 > **Research preview.** Run only your own, trusted scripts. Read [SECURITY.md](SECURITY.md) first.
 >
-> The live runs described here were made in December 2026, before the tool was renamed to BlueBox. This release was tested offline only; it has not run on Google Cloud yet.
+> The live runs described here were made in December 2026, some before the tool was renamed to BlueBox. The opt-in access and the handling of a run that never starts were checked live once, on development builds, before this release ([what was seen](docs/provider-assumptions.md#first-live-check-december-2026)); everything else since then was tested offline only. See the [changelog](CHANGELOG.md).
 
 Try it now, with no Google account, no configuration and no cost:
 
@@ -158,7 +158,7 @@ blueboxctl budget                           # limits and today's total; reads th
 blueboxctl backup /safe/ledger-copy.db      # a consistent copy of the ledger; changes nothing
 ```
 
-`--label KEY=VALUE` (up to 8) puts labels of your own on the job and in the ledger, for your own bookkeeping; the tool never acts on them. Keys and values use lowercase letters, digits, `_` and `-`; names starting with `bluebox` or `goog`, and `managed-by`, are refused. Labels are part of the request, so the same `--idempotency-key` with other labels is refused.
+`--label KEY=VALUE` (up to 8) puts labels of your own on the job and in the ledger, for your own bookkeeping; the tool never acts on them. Keys and values use lowercase letters, digits, `_` and `-`; names starting with `bluebox` or `goog`, and `managed-by`, are refused. Labels are part of the request, so the same `--idempotency-key` with other labels is refused. A run whose configuration turns on the [network](#opt-in-access-for-the-script) also carries the tool's own label `bluebox-network=internet`, on the job and its executions, for audit and to match the job with the run; a default run has no such label. Whether Google keeps it on the job and passes it to billing data is [not checked live](docs/provider-assumptions.md#network-access-label-and-the-clock-p12-and-p13).
 
 Outputs land in `out/RUN/task-N/` unless you pass `--out DIR`. Only you can read them. A folder named `.bluebox-partial-*` is left from a command that was killed, and can be deleted. The text report says whether the compute **may still be active**, and ends with the next command to run, if there is one. Add `--json` to any command for one JSON document on standard output instead; see [JSON output](#json-output).
 
@@ -305,7 +305,7 @@ These are a few runs, not a promise, and a faster local computer beat both. All 
 
 ### Opt-in access for the script
 
-**Not tested on Google Cloud.** These settings were tested against the simulator only. They rest on [provider assumptions](docs/provider-assumptions.md#opt-in-access-not-checked-live) that a live check still has to confirm.
+**Checked live once, not proven.** A development build ran with these settings on Google Cloud in December 2026, in one project and one region, with made-up secret values; [what was seen, and what was not checked](docs/provider-assumptions.md#first-live-check-december-2026). Otherwise they were tested against the simulator only, and rest on [provider assumptions](docs/provider-assumptions.md#opt-in-access-not-checked-live).
 
 By default the script has no internet and no credentials. Only the owner can change that, by turning on the following in the configuration. A request cannot turn on anything that the configuration does not list. Older versions of `blueboxctl` refuse a configuration that has a `[workload]` table.
 
@@ -330,7 +330,7 @@ api = "projects/my-bluebox-lab/secrets/api-token/versions/3"
 | --- | --- |
 | Laptop slept, network dropped, or you pressed Ctrl-C | The cloud run is not affected. Run `blueboxctl fetch RUN` (or `status`) when you are back |
 | `run` stays at `pending` after the computer slept | Every call to Google has its own time limit (30 s). After a sleep, the tool says so; a connection that died meanwhile is asked again a few times, each retry is shown, and after about three minutes without an answer the command stops with exit 20 (`provider_unclear`). Nothing about the run is changed by that: `blueboxctl fetch RUN` collects it later. To avoid it, keep the computer awake while `run` waits, or use `--detach` |
-| Exit 20 with `start_refused` | Google created the job but did not start it, and reports that it cannot, for example because the worker may not read a listed secret. The provider's reason is in the message. The script has not run, and such a run may never end by itself, so it keeps its place among the active runs. Fix the cause, then settle it with `blueboxctl cancel RUN`: it deletes the job and files, confirms both are gone and closes the run as `failed` (`start_refused`, exit 10). It does that only once the run's start window (15 minutes after the request) has closed, when the runner would refuse to start the script anyway; before that, it deletes nothing and says when. It never deletes a job whose execution shows a start |
+| Exit 20 with `start_refused` | Google created the job but did not start it, and reports that it cannot, for example because the worker may not read a listed secret. The provider's reason is in the message. The script has not run, and such a run may never end by itself, so it keeps its place among the active runs. Fix the cause, then settle it with `blueboxctl cancel RUN`: it deletes the job and files, confirms both are gone and closes the run as `failed` (`start_refused`, exit 10). It does that only once the run's start window (15 minutes after the request) has closed, when the runner would refuse to start the script anyway; before that, it deletes nothing and says when. The window is measured with this computer's clock, so keep it set correctly. It never deletes a job whose execution shows a start, or one that does not carry this run's labels. If `cancel` is interrupted after the job was deleted, the next `cancel` holds the run (`held`), because it cannot tell who deleted the job: settle it with `blueboxctl reconcile RUN --discard-outputs` |
 | Exit 6, "not submitted" | The sign-in, the network or a first check failed before anything was uploaded or created. Fix that and run the same command again; the same `--idempotency-key` is safe |
 | Exit 20 with "no job was created" | No compute was started, but files may have been uploaded. The same command can be repeated |
 | A cancel had no effect | Run `blueboxctl cancel RUN` again; each command sends one more |
@@ -380,7 +380,7 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 
 `outputs.verified` is true only if every task left a valid result and every file matched. A run that failed or was cancelled can have `false` there and still be fully cleaned up.
 
-While the provider reports that a run's execution cannot start, `observed.start_refused_since` says since when this tool has seen that, and `next_command` is `blueboxctl cancel RUN`. Once `cancel` has settled such a run, `workload.category` is `start_refused` (status `failed`, no exit code) and `warnings` holds `start_refused`: the script never ran, and no task time was seen. Its reservation is kept, as for any submitted run; the bill, if any, is in the billing data.
+While the provider reports that a run's execution cannot start, `observed.start_refused_since` says since when this tool has seen that, and `next_command` is `blueboxctl cancel RUN`. Once `cancel` has settled such a run, `workload.category` is `start_refused` (status `failed`, no exit code) and `warnings` holds `start_refused`: the script never ran, and no task time was seen. Its reservation is kept, as for any submitted run: it stays in `reserved_usd` and in the reserved total of the UTC day the run was submitted, because a job existed and only billing data can show whether anything was billed. It is counted once; repeating `cancel` or `reconcile` adds or releases nothing. The run no longer holds an active slot once it is closed, so `budget` stops counting it among `active_runs` and a new run can start. The bill, if any, is in the billing data.
 
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 
@@ -418,6 +418,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 | | |
 | --- | --- |
 | [SECURITY.md](SECURITY.md) | Supported use, limits, how to stop and clean up |
+| [Changelog](CHANGELOG.md) | What changed in each version, and known limits |
 | [How BlueBox signs in](docs/authentication.md) | Which identity does what, with a diagram and examples |
 | [Offline modes](docs/offline-modes.md) | What the dry run and the simulator do, and do not do |
 | [Benchmarks](docs/benchmarks.md) | All measured times, with the data in `benchmarks/` |
