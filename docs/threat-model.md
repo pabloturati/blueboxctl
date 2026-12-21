@@ -1,10 +1,10 @@
 # Threat model
 
-**Date:** 2026-12-18 · This describes what the tool protects, how, and where that stops. It is the project's own review, not a certification or a penetration test.
+**Date:** 2026-12-18, updated 2026-12-20 · This describes what the tool protects, how, and where that stops. It is the project's own review, not a certification or a penetration test.
 
 ## What it is for
 
-One trusted person runs **their own** Python script, from their own computer, in a Google Cloud project used for nothing else. The script may have bugs. The time, size and number of tasks are bounded, and it has no network access.
+One trusted person runs **their own** Python script, from their own computer, in a Google Cloud project used for nothing else. The script may have bugs. The time, size and number of tasks are bounded, and by default it has no network access and no credentials.
 
 **It is not** a safe place for hostile code, a multi-user service, or a limit on your bill.
 
@@ -23,7 +23,7 @@ One trusted person runs **their own** Python script, from their own computer, in
 
 | Actor | Treated as |
 | --- | --- |
-| The operator | Trusted. Can raise limits in the configuration, use another state folder, or use the console. Nothing here stops a trusted administrator |
+| The operator | Trusted. Can raise limits in the configuration, use another state folder, or use the console. Nothing here stops a trusted administrator. See [who is the operator](#who-is-the-operator) |
 | The script | Trusted intent, possibly buggy. The sandbox limits the damage if a script goes wrong |
 | Input and output data | May be malformed or malicious |
 | A second process, terminal or computer | Accidental races are expected |
@@ -89,27 +89,52 @@ Read 2026-12-18 in the official documentation (links below). "Observed" means se
 | A task is run again by Google | The runner refuses if the task already started or has a result | The check is not atomic, so two starts at the same moment could both pass. A repeat could still be billed |
 | The worker identity is misused by changed runner code | The identity reaches one bucket only | It can change other runs' files in that bucket. The runner file is not signed. Use one run at a time if that matters |
 | The daily limit is avoided | – | It is per computer and per state folder. It guards against accidents, not against the operator |
-| A lost or moved ledger starts a new daily budget | With strict state, live commands refuse a missing ledger and a relative state folder; only `init` creates one | Off by default. Strict state catches accidents, such as another working folder or an unset variable. Whoever can delete the ledger can also run `init` |
-| The configuration's limits are raised by mistake | With a pinned policy, `plan` and `run` refuse a `[policy]` other than the pinned one, and the ledger refuses such a run from older versions too | Off by default. Whoever can run `init --pin-policy --accept-policy-change`, or edit the ledger, can change the pin |
+| A lost or moved ledger starts a new daily budget | With strict state, live commands refuse a missing ledger, an unnamed, relative or linked state folder, and the per-user default. Only `init --new-ledger` creates a ledger, never over any file that is there, and it says that history starts from zero. The `ledger_missing` message says to restore the ledger | Off by default. Strict state catches accidents, such as another working folder or an unset variable. Whoever can delete the ledger can also run `init --new-ledger` for a configuration that names no `ledger_id` |
+| An empty, damaged, locked or half-written ledger | Named as `ledger_corrupt` or `ledger_unreadable`, never as missing. `budget` fails instead of showing a full budget. `init` never adopts such a file | A person has to look at it. The tool does not repair or replace it |
+| Two environments use each other's ledger | A ledger made by `init --new-ledger` for a configuration with `strict_state` is bound to it: it refuses any configuration that does not name its `ledger_id`, and the configuration refuses any other ledger or state folder | Off by default. A copy of the ledger has the same ID; old copies must be retired by hand |
+| The configuration is changed or switched (`--config`, `BLUEBOX_CONFIG`) to raise limits, open the network or add secrets | With a pinned ledger, `plan` and `run` refuse any change to `[policy]`, `[workload]`, the project, region, bucket, image or identities (`workload_changed`, `policy_changed`, `settings_changed`). The ledger itself refuses such a run from older versions too. Every pin is kept in an append-only record | Off by default. Whoever can run `init --pin-policy --accept-policy-change`, or edit the ledger file, can change the pin. It binds this computer only, not the submitter identity |
+| An older version is used on a strict, pinned or bound setup | Older versions refuse a configuration with `strict_state`, `state_path`, `ledger_id` or `[workload]`, and a pinned or bound ledger refuses their runs | Older versions ignore `BLUEBOX_STRICT_STATE`: with only the variable, they create a new ledger. Use the configuration key |
 | A simulation touches something real | Its own ledger, made-up names, and no Google client. Run names of the two modes are refused by the other one. Your own script needs `--trust-script` | With that option the script runs on your computer, as you, with no isolation. See [Offline modes](offline-modes.md) |
 | Logs reveal data | Reports do not include secrets | Whatever the script prints goes to Cloud Logging and stays for the project's retention time |
+
+## Who is the operator
+
+Whoever controls the configuration file, `--config`, `BLUEBOX_CONFIG`, `BLUEBOX_STATE`, `BLUEBOX_STRICT_STATE` or the environment of the command is the operator. They choose the limits, the network mode and the secrets. "A request cannot turn it on" means that the options of `plan` and `run` cannot; it does not mean that the person who picks the configuration cannot. A less trusted caller, such as a program that writes requests for you, must go through a wrapper that fixes all of these and passes on only the request.
+
+Strict state, a bound ledger and a pinned ledger make a changed or switched configuration fail loudly **on this computer**. They are client-side checks. They cannot stop anyone who holds the submitter identity, or your own Google login, and uses other tools: such a person can create a job whose runner has the network on, or that mounts any secret the worker identity can read, and no ledger sees it. What bounds that is set up in Google Cloud, by the owner, and is not checked by this tool:
+
+- **Who can act as the submitter.** Grant the right to impersonate the submitter identity (`roles/iam.serviceAccountTokenCreator` on it) only to the one person or machine that runs `blueboxctl`, and create no keys for it.
+- **What the worker can read.** Grant the worker `roles/secretmanager.secretAccessor` only on the secrets that the configuration lists, never on the project. Then a job made by other means can mount no other secret.
+- **What it can cost.** The project's budget alerts and spend cap, as in the [one-time setup](../README.md#one-time-owner-setup).
+- **What was done.** Cloud Audit Logs record who created each job, so a job made outside this tool can be found afterwards. Whether that record shows the job's arguments, such as `--allow-egress`, and whether an organization policy can refuse such jobs beforehand, was not checked.
 
 ## Opt-in access, not checked live
 
 Everything above describes the default, which these settings do not change. The owner can give the script more, in the configuration's `[workload]` table. A request can only choose among what the configuration lists, and older versions of the tool refuse such a configuration. **None of this has run on Google Cloud.** It was tested against the simulator and a fake sandbox launcher, which isolate nothing. The provider facts it relies on are listed as unverified in [provider-assumptions.md](provider-assumptions.md#opt-in-access-not-checked-live).
+
+**For code you did not write.** These settings may be used for semi-trusted code, such as code that a program wrote, not one trusted person's own script. Then, as far as the checks above hold: the script still gets no worker token while the metadata server does not answer; it cannot reach the bucket or other runs' files; its time, tasks and size are bounded, and the provider ends it at the time limit. What does not hold: with the network on, everything the script can read, every input and every secret it was given, can leave, and its traffic is not bounded. Give such code only secrets made for it, with the least rights, and treat its outputs as untrusted.
 
 ### Network (`network = "internet"`)
 
 | | |
 | --- | --- |
 | What changes | The runner starts the sandbox with `--allow-egress`. Google documents that this "disables network isolation and exposes VPC/external endpoints reachable by the host" |
-| What the runner still checks | Before every script: the metadata server (169.254.169.254, and the IPv6 address that Compute Engine documents) and the Google API address (199.36.153.8) must not answer. The script never starts if one does, and the run ends as `isolation_failed`. The other checks stay: the runner's folders, its environment and the read-only inputs |
+| What the runner still checks | Before every script: the metadata server (169.254.169.254, and the IPv6 address that Compute Engine documents) and the Google API address (199.36.153.8) must not answer. The script never starts if one does, and the run ends as `isolation_failed`. A check that times out is tried once more, for 3 s, because a timeout cannot tell "blocked" from "slow"; it still counts as closed, and each check's outcome (connected, refused, unreachable, timeout, error) is recorded in the task's report. The other checks stay: the runner's folders, its environment and the read-only inputs |
 | Why the metadata server matters | It hands out the worker identity's token. With that token, a process can read and change every run's files in the bucket |
 | What Google does not say | Whether a sandbox with egress can reach the metadata server. The documentation only says that sandboxes have no access to it *by default*. If it can, every run with the network on fails before the script runs. Accepting the token in the sandbox instead would be a separate decision, and it is not offered |
 | What is not limited | Where the script connects and what it sends. Anything it can read, its inputs included, can leave. Its traffic is not in the estimate and not under any limit of this tool |
 | What the job says | The network mode is in the job's own command line, not only in the bucket. The runner refuses to start if the two differ, so a changed file in the bucket cannot turn the network on |
 
 The check is a check, not proof: it opens a connection to three addresses and closes it. Like the default check, it does not show that a determined script cannot find another way.
+
+What each kind of address means with the network on:
+
+| Address | Expected | Why it matters |
+| --- | --- | --- |
+| The public internet | Reachable: that is what the setting is for | Anything the script can read can leave |
+| Private addresses reachable by the host (VPC, the instance, the outer container's local services, the sandbox launcher) | **Unknown** (P2). Not probed yet | A local service of the outer container would be outside the sandbox. A live check is needed before this is trusted |
+| The metadata server (IPv4 and IPv6) | Must not answer; checked before every script | It hands out the worker's token. If it answers, the script does not run |
+| 199.36.153.8, the private Google API range | Must not answer; checked before every script | Not a credential: a Google API needs a token. It is a sign that traffic takes an internal route that this design did not expect. Public Google API names are reachable like any other internet address |
 
 ### Scenarios with the network on
 
@@ -126,15 +151,16 @@ The configuration lists Secret Manager secrets by reference, each with a pinned 
 
 | | |
 | --- | --- |
-| How the value travels | The job mounts each requested secret as a Cloud Run secret volume, for the trusted runner's container only. The runner copies the value into the sandbox's in-memory input volume, which the sandbox sees read-only. The script reads `$BLUEBOX_SECRETS_DIR/NAME` |
+| How the value travels | The job mounts each requested secret as a Cloud Run secret volume, for the trusted runner's container only. By default (`script-user`), the runner copies each value into a hand-off folder of the sandbox's in-memory work volume. Before the script starts, the sandbox's first step, which runs as the script's user, moves it into a new folder under the sandbox's `/tmp` that only that user can open (folder 0700, files 0400), deletes the hand-off copy and checks that it is gone and that it owns the new files. If any of that fails, the script does not start. With `any-sandbox-user`, the copy stays in the read-only input volume, mode 0444. The script reads `$BLUEBOX_SECRETS_DIR/NAME` |
 | Where the value never goes | Your computer, the command line of any process, the bucket, the job's environment, the logs that `blueboxctl` writes, the ledger, `plan`, reports, `--json` output and error messages. Only names reach those; references are in the configuration and the job. Tests follow a made-up value through a whole simulated run and look for it in every file and output |
-| Who can read it | The script and every process it starts. The runner. The worker identity, and so anyone who can start jobs as the worker: **the submitter too**, with a job of its own. Anyone with `secretAccessor` on that secret |
+| Who can read it | The script and every process it starts. The runner. The worker identity, and so anyone who can start jobs as the worker: **the submitter too**, with a job of its own. Anyone with `secretAccessor` on that secret. Inside the sandbox: by default, only the script's user once the script runs, but every user of the sandbox during the hand-off, before any request code runs; with `any-sandbox-user`, every user of the sandbox for the whole run. Root in the sandbox, if there is one, can always read it |
+| What the run records | The delivery, the user and group IDs the script runs as, the processes and their user IDs seen in the sandbox, and the mode and owner of each secret file and folder, never the value. Also whether the hand-off copy was removed, and how many were left after the run. The live check that settles P1 reads this |
 | What the script can do with it | Anything. It can print it (then it is in Cloud Logging), write it to an output file (then it is in the bucket and on your computer) or, with the network on, send it anywhere |
 | Permission | One `secretAccessor` binding per listed secret, for the worker only, on that secret only. `setup --print` prints it and grants nothing. The worker's other permissions do not change |
 
-**Why this delivery.** Three were possible, and two are ruled out by Google's own documentation. The sandbox reference says, for `--env`, "never pass secrets", and for `--mount`, "never mount secrets"; and a sandbox can only be given in-memory volumes, so a secret volume cannot reach it directly. Reading the value from the laptop and uploading it would put it in the bucket and on the submitter's side. So the value goes from Secret Manager to the runner's container, which already holds the worker's token and is trusted, and from there into the sandbox's private in-memory volume. That volume belongs to one task and is gone when it ends. The files are readable by any user in the sandbox, like the script itself, because the sandbox may use another user ID; only the runner and the sandbox see that volume. The runner hides its own copy of the mount (`/bluebox/secrets`) from the script and checks it is unreachable, as for the bucket folders. This still gives a value to a sandbox, which the reference advises against; it is done only for secrets the owner listed and the request named.
+**Why this delivery.** Three were possible, and two are ruled out by Google's own documentation. The sandbox reference says, for `--env`, "never pass secrets", and for `--mount`, "never mount secrets"; and a sandbox can only be given in-memory volumes, so a secret volume cannot reach it directly. Reading the value from the laptop and uploading it would put it in the bucket and on the submitter's side. So the value goes from Secret Manager to the runner's container, which already holds the worker's token and is trusted, and from there into one of the sandbox's private in-memory volumes. They belong to one task and are gone when it ends. The runner cannot give the files to the script's user directly: the sandbox may use another user ID, which is not known before a live check. So the files are first readable by any user in the sandbox, and the sandbox's own first step, as the script's user, takes them into a private folder. The only window is before the script starts. If the sandbox turns out to have a single user, as nobody has yet observed, the two modes are equal in practice. The runner hides its own copy of the mount (`/bluebox/secrets`) from the script and checks it is unreachable, as for the bucket folders. This still gives a value to a sandbox, which the reference advises against; it is done only for secrets the owner listed and the request named.
 
-**Checks.** Every secret the job mounts must be listed in the configuration, at the listed version, or the job is not sent. The runner refuses to start if the job's mounts and the bucket's specification name different secrets, if a value cannot be read, or if it is above 64 KiB. The script does not start if the files cannot be read in the sandbox. A version is always a number, so the plan and the record say which value was used; `latest` is refused.
+**Checks.** Every secret the job mounts must be listed in the configuration, at the listed version, or the job is not sent. The delivery is named on the job's command line when it is not the default, and the runner refuses to start if the job and the bucket's specification differ, so a changed file in the bucket cannot open the secrets to every user. The runner refuses to start if the job's mounts and the bucket's specification name different secrets, if a value cannot be read, or if it is above 64 KiB. The script does not start if the files cannot be read in the sandbox. A version is always a number, so the plan and the record say which value was used; `latest` is refused.
 
 ### Scenarios with secrets
 
@@ -146,6 +172,8 @@ The configuration lists Secret Manager secrets by reference, each with a pinned 
 | The script leaks the value | Nothing in this tool | The value is in logs, outputs or, with the network on, anywhere |
 | The submitter's key is stolen | – | It can start a job as the worker and read every secret the worker can |
 | A secret is listed by mistake | Each run's plan shows its name, and `setup --print` the binding | Once granted, every request can name it |
+| Another user in the sandbox reads the secret | By default, the file is private to the script's user before the script starts | The hand-off window before the script; root in the sandbox. With `any-sandbox-user`, the whole run |
+| A changed specification in the bucket asks for `any-sandbox-user` | The runner compares it with the job's command line | – |
 
 ## Supply chain
 

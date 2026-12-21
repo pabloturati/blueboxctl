@@ -1,6 +1,6 @@
 # How BlueBox signs in
 
-**In short:** you sign in to Google once. For each command, `blueboxctl` uses that sign-in to borrow the rights of a restricted service account for up to an hour. Your script never gets any credentials.
+**In short:** you sign in to Google once. For each command, `blueboxctl` uses that sign-in to borrow the rights of a restricted service account for up to an hour. By default, your script never gets any credentials.
 
 This is only about **live** commands. `--dry-run`, `plan`, `setup --print` and `--simulate` never read a sign-in.
 
@@ -16,7 +16,7 @@ This is only about **live** commands. `--dry-run`, `plan`, `setup --print` and `
 | **You** | Asking Google for the submitter's pass | Whatever your Google account can do. That is why the tool should not work as you |
 | **Submitter**, a service account | Everything `blueboxctl` does in the cloud: upload, create and delete the job, read results and logs | Create, run, cancel and delete Cloud Run jobs in the one project, read its logs, use the one bucket, and start jobs as the worker |
 | **Worker**, a service account | The runner, the trusted code around your script | Read and write files in the one bucket |
-| **Your script** | Your work, in the sandbox | Nothing in Google Cloud. It has no credentials |
+| **Your script** | Your work, in the sandbox | Nothing in Google Cloud. By default it has no credentials: it gets no token, and the runner checks before every script that the metadata server, which hands them out, does not answer |
 
 That table is the default. The configuration's [opt-in access](../README.md#opt-in-access-for-the-script) can change two rows, as below. Neither has been tested on Google Cloud.
 
@@ -138,7 +138,8 @@ Only if the configuration's `[workload.secrets]` lists them, and only those a re
 | **You** | Nothing. `blueboxctl` never reads a value: your sign-in is not used for Secret Manager, and the value never reaches your computer unless the script writes it to an output |
 | **Submitter** | No new permission. But it can start jobs as the worker, so **anyone with the submitter's pass can read every secret the worker can**, with a job of their own |
 | **Worker** | `roles/secretmanager.secretAccessor` on each listed secret, one binding each, on that secret only. The job's secret volumes use it. The runner, which acts as the worker, reads the value and copies it for the script |
-| **Your script** | Can read each secret it was given, and so can every process it starts. Still no Google credentials: the value is a file, not a token for Google Cloud |
+| **Your script** | Can read each secret it was given, and so can every process it starts. Still no Google credentials from this tool, as long as the metadata server does not answer and the secret is not itself a Google credential (a key file or a token). Do not list one |
+| **Other users in the sandbox** | By default (`secret_delivery = "script-user"`), none once the script runs: the files are in a folder of the script's own user (0700, files 0400). Before the script starts, the hand-off copy is readable by any user there. With `secret_delivery = "any-sandbox-user"`, a test-only setting for made-up values, every user in the sandbox can read the files for the whole run. Each task's report records the mode and owner of the files, never the value |
 
 `setup --print` prints the bindings and grants nothing:
 
@@ -147,7 +148,11 @@ gcloud secrets add-iam-policy-binding api-token --project="$PROJECT" \
   --member="serviceAccount:$WORKER" --role=roles/secretmanager.secretAccessor
 ```
 
-A binding allows every version of that secret. The configuration pins one version, so each run's plan and record say which. To take access away, remove the binding; the next run that names the secret fails before the script starts.
+A binding allows every version of that secret. The configuration pins one version, so each run's plan and record say which.
+
+**Rotating a secret.** Add the new version in Secret Manager, change the version number in the configuration (re-pin the ledger with `init --pin-policy --accept-policy-change` if it is pinned), then disable or destroy the old version. The binding stays as it is. A job made by other means could still read every enabled version, so do not leave old ones enabled.
+
+To take access away, remove the binding; the next run that names the secret fails before the script starts.
 
 ## What this does not protect
 

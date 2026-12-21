@@ -36,7 +36,7 @@ The first two never contact Google or read a Google sign-in. More in [Offline mo
 1. Checks the request against fixed limits, and refuses before anything is created.
 2. Shows an upper **estimate**. It is not a maximum bill.
 3. Uploads the script and starts one Cloud Run job with a time limit that Google enforces and zero retries.
-4. Runs the script in a Cloud Run **sandbox** (Preview), with no internet, no credentials and no access to the bucket. If the sandbox does not work, the script does not run. There is no fallback to unsandboxed execution.
+4. Runs the script in a Cloud Run **sandbox** (Preview), by default with no internet, no credentials and no access to the bucket. If the sandbox does not work, the script does not run. There is no fallback to unsandboxed execution.
 5. Downloads the outputs and checks their hashes.
 6. Deletes the job and files, then confirms both are gone.
 
@@ -202,20 +202,28 @@ The 2-day rule is part of the [one-time setup](#one-time-owner-setup). A bucket 
 - `--max-estimated-cost USD` is a **refusal threshold**: the run is refused before anything is created if the estimate is above it. It does not cap the bill, and it can only lower the per-run limit. The configuration's `[policy]` sets the per-run and daily limits.
 - **Billing data arrives hours later** (2 to 4 hours in the study). The tool never shows billed cost; `Usage` is derived from provider times and is not a bill.
 - The packaged prices are dated 2026-12-18. After 30 days, `plan` and `run` refuse with `price_stale` (exit 4) until `src/blueboxctl/prices.json` is checked and updated.
-- `blueboxctl budget` shows the limits, today's reserved total (UTC), what is left, the number of active runs and the price table's dates. It reads the ledger only: it signs in nowhere, writes nothing and creates no ledger.
+- `blueboxctl budget` shows the limits, today's reserved total (UTC), what is left, the number of active runs, the price table's dates and the ledger's pin. It reads the ledger only: it signs in nowhere, writes nothing and creates no ledger. A ledger it cannot read is an error, never an empty budget.
 
 ### The ledger, and strict state
 
 The daily total and the active runs are counted in a local ledger, in `$BLUEBOX_STATE` or `~/.local/state/blueboxctl`. By default the first command creates it. A new ledger starts from zero, so a different `BLUEBOX_STATE` would also be a new daily budget.
 
-To make that a refusal instead, turn on strict state, with `strict_state = true` in the configuration or `BLUEBOX_STRICT_STATE=1`. The variable can turn it on, never off. Then every live command, `plan` included, refuses with exit 2:
+To make that a refusal instead, turn on strict state, with `strict_state = true` in the configuration or `BLUEBOX_STRICT_STATE=1`. The variable can turn it on, never off. Then every live command, `plan` and `budget` included, refuses with exit 2, before any sign-in:
 
-- `ledger_missing` if the state folder has no ledger that was set up before. Nothing is created, not even the folder.
-- `state_path_relative` if `BLUEBOX_STATE` is a relative path, which would depend on the folder the command starts in.
+- `ledger_missing` if the expected ledger is not there. Restore it from its backup, or find out where it went: starting a new one would forget the runs and reservations it holds.
+- `ledger_corrupt`, `ledger_unreadable` or `ledger_is_link` if a file is there but is not a usable ledger: empty, damaged, locked by another process, interrupted mid-write, or a link. It is left as it is.
+- `state_path_unset` if neither `BLUEBOX_STATE` nor the configuration's `state_path` names the folder. Strict state never uses the per-user default.
+- `state_path_relative` or `state_path_link` if the folder is a relative path or a symbolic link, or `state_path_mismatch` if `BLUEBOX_STATE` and `state_path` differ.
 
-Create the ledger once, on purpose, with `blueboxctl init`. It refuses a relative path, and it is safe to repeat: it reports whether it created the ledger and the install ID. Simulated runs are never strict. Older versions of `blueboxctl` refuse a configuration with `strict_state`.
+A new environment creates its ledger once, on purpose: `blueboxctl init --new-ledger`. It refuses if anything of a ledger is already there, even an empty or broken file, and says that the new ledger's history and reservations start from zero. Without `--new-ledger`, `init` only checks an existing ledger and never creates one. Simulated runs are never strict.
 
-To also hold the limits still, pin the ledger to the configuration's current `[policy]` with `blueboxctl init --pin-policy`. From then on, `plan` and `run` refuse with `policy_changed` (exit 3) while the `[policy]` differs, before any sign-in. Changing the pin is a separate, deliberate step: `blueboxctl init --pin-policy --accept-policy-change`. The ledger itself enforces the pin for every new run, so an older version of `blueboxctl` with another policy fails too (an internal error, before anything is uploaded); with the same policy it works. Pinning needs a SQLite with JSON functions, as in current Python builds.
+**One ledger per configuration.** With `strict_state = true` in the configuration, `init --new-ledger` binds the new ledger to that configuration and prints the line to add to it, such as `ledger_id = "0123456789ab"`. The configuration can also name its folder, as an absolute path: `state_path = "/srv/bluebox/state"` (then `BLUEBOX_STATE` must be unset or the same). From then on, that ledger refuses with `ledger_mismatch` any configuration that does not name its `ledger_id`, and the configuration refuses any other ledger. Two environments, such as a lab and a separate production setup, cannot use each other's ledger by accident. `init --new-ledger` refuses while the configuration names a `ledger_id`. A copy of the ledger file has the same install ID: retire old copies when you restore one.
+
+**Pinning the owner's settings.** `blueboxctl init --pin-policy` pins the ledger to what the owner set: `[policy]`, `[workload]` (network, secrets, secret delivery) and the project, region, bucket, image and identities. From then on, `plan` and `run` refuse with `workload_changed`, `policy_changed` or `settings_changed` (exit 3) while any of them differs, before any sign-in. That includes switching `--config` or `BLUEBOX_CONFIG` to another file. Changing the pin is a separate, deliberate step: `blueboxctl init --pin-policy --accept-policy-change --reason "why"`. Each pin is kept in an append-only record in the ledger; `budget` shows the last one and whether the current configuration matches it.
+
+**Older versions.** A ledger that is pinned or bound refuses every new run that does not carry the matching settings, by a check in SQLite itself, so an older `blueboxctl` fails with an internal error before anything is uploaded. Older versions also refuse a configuration with `strict_state`, `state_path` or `ledger_id`. They ignore `BLUEBOX_STRICT_STATE`: to rely on strict state, put it in the configuration. Pinning and binding need a SQLite with JSON functions, as in current Python builds.
+
+These checks are on this computer only. They stop mistakes; they cannot stop someone who holds the submitter identity and uses other tools. See [the threat model](docs/threat-model.md#who-is-the-operator).
 
 ### Fixed limits
 
@@ -286,7 +294,7 @@ These are a few runs, not a promise, and a faster local computer beat both. All 
 
 **Not tested on Google Cloud.** These settings were tested against the simulator only. They rest on [provider assumptions](docs/provider-assumptions.md#opt-in-access-not-checked-live) that a live check still has to confirm.
 
-By default the script has no internet and no credentials, and nothing in this section changes that. The owner can turn the following on in the configuration. A request cannot turn on anything that the configuration does not list. Older versions of `blueboxctl` refuse a configuration that has a `[workload]` table.
+By default the script has no internet and no credentials. Only the owner can change that, by turning on the following in the configuration. A request cannot turn on anything that the configuration does not list. Older versions of `blueboxctl` refuse a configuration that has a `[workload]` table.
 
 ```toml
 [workload]
@@ -296,10 +304,12 @@ network = "internet"   # default "none"; applies to every run of this configurat
 api = "projects/my-bluebox-lab/secrets/api-token/versions/3"
 ```
 
-- **`network = "internet"`** lets the script open connections. The sandbox's network isolation is off for these runs. Before every script, the runner still checks that the metadata server and the Google API address do not answer, and does not start the script if one does: that is where a process would get the worker's token. This is a check before the script, not a guarantee from Google. Google does not document whether a sandbox with the network on can reach the metadata server.
+- **`network = "internet"`** lets the script open connections. The sandbox's network isolation is off for these runs. Before every script, the runner still checks that the metadata server (IPv4 and IPv6) and a Google API address do not answer, and does not start the script if one does. The metadata server is where a process would get the worker's token; the Google API address is checked as a sign that traffic is not routed somewhere unexpected. A check that times out is tried once more, for longer, and each check's outcome (connected, refused, unreachable, timeout) is recorded in the run's report. This is a check before the script, not a guarantee from Google. Google does not document whether a sandbox with the network on can reach the metadata server.
 - **Its internet traffic is not bounded** by the estimate or by any limit here. `plan` shows the setting and a warning, and the report and the record of each run say what it was allowed. See the [threat model](docs/threat-model.md#opt-in-access-not-checked-live).
 - **`[workload.secrets]`** lists Secret Manager secrets by reference, each with a pinned version number, in the configuration's project. A run gets a secret only if the request names it: `blueboxctl run job.py --secret api`. A name that is not listed is refused, and no option takes a value. The script reads the value from the file `$BLUEBOX_SECRETS_DIR/api`.
-- **Who can read a secret:** the script and every process it starts, the worker identity, and anyone who can start jobs as the worker, the submitter included. With the network on, the script can also send it anywhere. `blueboxctl` never writes a value to your computer, the bucket, the logs, the ledger, a report or an error message; the script can. `setup --print` prints the one permission to grant per secret and grants nothing. See [who can read what](docs/authentication.md#secrets-for-the-script).
+- **How the value reaches the script.** By default (`secret_delivery = "script-user"`), the runner hands the files to the sandbox, where they are moved into a folder that only the script's own user can read (folder 0700, files 0400), before the script starts. The short hand-off copy is readable by any user in the sandbox until then; no request code runs during that time. If the move fails, the script does not run. `secret_delivery = "any-sandbox-user"` in `[workload]` keeps one shared, read-only copy (0444) instead; it is meant only for a first live check with a made-up value, and `plan` warns about it. Each task's report records the delivery, the file modes and owners and the user IDs, never the value.
+- **Who can read a secret:** the script and every process it starts, the worker identity, and anyone who can start jobs as the worker, the submitter included. With `any-sandbox-user`, also every other user in the sandbox. With the network on, the script can also send it anywhere. `blueboxctl` never writes a value to your computer, the bucket, the logs, the ledger, a report or an error message; the script can. `setup --print` prints the one permission to grant per secret and grants nothing. See [who can read what](docs/authentication.md#secrets-for-the-script).
+- **Who decides.** Whoever controls the configuration file, `--config`, `BLUEBOX_CONFIG` or the environment of the command is the operator: they can turn these settings on. A [pinned ledger](#the-ledger-and-strict-state) refuses a changed configuration, but only on this computer.
 
 ### When things go wrong
 
@@ -357,11 +367,13 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 
-`access` says what the script was allowed to reach: `network` is `none` or `internet`, and `secrets` lists the names of the secrets it was given, never their values (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none` and `[]`, which was true then. `plan --json` has the same field.
+`access` says what the script was allowed to reach: `network` is `none` or `internet`, `secrets` lists the names of the secrets it was given, never their values, and `secret_delivery` (only when there are secrets) is `script-user` or `any-sandbox-user` (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none` and `[]`, which was true then. `plan --json` has the same field. With opt-in access, each task in `workload.tasks[]` can also have `probes` (what each network check met, with the network on) and `secret_delivery` (the delivery, user IDs, and the mode and owner of each secret file, never a value).
 
-Each row of `list --json` has `run_id`, `state`, `workload`, `reserved_usd`, `created` (UTC, ISO 8601), `idempotency_key` and `labels`. A run recorded by an older version has `null` and `{}` for the last two.
+Each row of `list --json` has `run_id`, `state`, `workload`, `reserved_usd`, `created` (UTC, ISO 8601), `idempotency_key`, `labels` and `access`. A run recorded by an older version has `null` and `{}` for the key and labels, and `none` and `[]` for access.
 
-`budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`, `pinned_policy`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version` and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created`, `install_id`, `pinned_policy` and `pin_changed`.
+`logs --json` has `lines` (the text of each line, oldest first) and `entries`: the same lines, each with `text`, `timestamp` (UTC), `insert_id` and `task_index`, `null` where the provider did not say. A line that the script printed as one JSON object is given back as JSON (with sorted keys, and whole numbers as integers), never in Python's notation. This was tested against stand-in log entries only; how Cloud Logging stores such a line is [not yet checked live](docs/provider-assumptions.md#further-unknowns-for-the-first-live-check-p1-to-p8).
+
+`budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`, `bound`, `created`, `created_by`, `pinned_settings`, `pins`, `last_pin`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version`, `settings_version`, `settings_match_pin` (`null` without a pin) and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created`, `install_id`, `bound`, `pin_changed`, `pinned_settings`, `pins` and `last_pin` (`version`, `parts`, `previous`, `at`, `tool_version`, `reason`).
 
 ## Writing a script
 

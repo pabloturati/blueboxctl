@@ -20,9 +20,13 @@ submitter_identity = "bluebox-submitter@my-bluebox-lab.iam.gserviceaccount.com"
 # python:3.12.13-slim, multi-platform digest read from Docker Hub on 2026-12-16
 image = "python:3.12.13-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36"
 
-# Optional: live commands refuse a missing ledger or a relative BLUEBOX_STATE, instead of
-# starting a new daily budget. Create the ledger once with `blueboxctl init`.
+# Optional: live commands refuse a missing or unreadable ledger, and an unset, relative or
+# linked state folder, instead of starting a new daily budget. A new environment creates its
+# ledger once with `blueboxctl init --new-ledger`, which prints the ledger_id line to add.
+# Older versions of blueboxctl refuse these keys (they ignore BLUEBOX_STRICT_STATE).
 # strict_state = true
+# state_path = "/srv/bluebox/state"     # absolute; BLUEBOX_STATE must then be unset or equal
+# ledger_id = "0123456789ab"            # this configuration uses that ledger and no other
 
 # Optional. No value can go above the tool's fixed limits
 # (4 vCPU, 16 GiB, 32 tasks, 60 minutes). max_tasks x max_active_runs can be 32 at most.
@@ -49,6 +53,9 @@ max_output_mib = 10                     # per task; default 50
 # on Google Cloud yet. Older versions of blueboxctl refuse a configuration with this table.
 # [workload]
 # network = "internet"                  # default "none": the script reaches nothing
+# secret_delivery = "any-sandbox-user"  # default "script-user": only the script's own user
+#                                       # can read the files. This one lets EVERY user in
+#                                       # the sandbox read them: made-up values only
 #
 # Secrets that a request may give the script with --secret NAME. References only, never
 # values; a pinned version number in this project. `setup --print` shows the permission to

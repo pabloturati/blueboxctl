@@ -4,7 +4,7 @@ Two ways to use BlueBox without an account, a sign-in, a configuration or any co
 
 ## Dry run
 
-`blueboxctl run … --dry-run` is the same as `blueboxctl plan …`: it checks the script, the inputs and the limits, and prints the estimate. It starts nothing and reserves nothing; it only creates the empty local ledger if there is none, and with [strict state](../README.md#the-ledger-and-strict-state) it refuses instead. Other options of `run`, such as `--detach`, are accepted and have no effect.
+`blueboxctl run … --dry-run` is the same as `blueboxctl plan …`: it checks the script, the inputs and the limits, and prints the estimate. It starts nothing and reserves nothing; it only creates the empty local ledger if there is none, and with [strict state](../README.md#the-ledger-and-strict-state) it refuses instead, as it does for a ledger it cannot read. Other options of `run`, such as `--detach`, are accepted and have no effect.
 
 - It uses your configuration if you have one. If not, it uses made-up names and the default limits, and warns. A file that you name with `--config` or `BLUEBOX_CONFIG` must exist.
 - Prices come from a table in the package, with a date. They are list prices, without free tier or credits. With your own configuration, prices older than 30 days are refused, as in a live run.
