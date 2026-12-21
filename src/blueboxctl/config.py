@@ -59,6 +59,13 @@ _MEMORY = re.compile(r"([0-9]{1,9})(Mi|Gi)")
 # open connections; the runner still refuses to start it if the metadata server or the
 # Google API address answers. See docs/threat-model.md.
 NETWORKS = ("none", "internet")
+# How a secret reaches the script. "script-user", the default: the sandbox's own part moves
+# each value into a private folder (0700, files 0400) of the user that runs the script, and
+# removes the shared copy before the script starts. "any-sandbox-user": the value stays in a
+# file that every user in the sandbox can read (0444); meant only for a first live check with
+# a made-up value, while the sandbox's users are not known. See docs/threat-model.md.
+SECRET_DELIVERIES = ("script-user", "any-sandbox-user")
+SCRIPT_USER, ANY_SANDBOX_USER = SECRET_DELIVERIES
 # Secrets are named in the configuration, by reference, and requested by that name. A value
 # is never accepted from a request, and never written by this tool.
 MAX_SECRETS = 8
@@ -133,6 +140,7 @@ class Workload:
 
     network: str = "none"
     secrets: tuple[SecretRef, ...] = ()
+    secret_delivery: str = SCRIPT_USER
 
     def allowed(self, name: str) -> SecretRef | None:
         return next((item for item in self.secrets if item.name == name), None)
@@ -238,14 +246,24 @@ def _workload(raw: Any, project: str) -> Workload:
     """The owner's opt-in access for the script. Every key is refused unless known."""
     if not isinstance(raw, dict):
         raise InvalidInput("config_invalid", "[workload] must be a table")
-    if unknown := sorted(set(raw) - {"network", "secrets"}):
+    if unknown := sorted(set(raw) - {"network", "secrets", "secret_delivery"}):
         raise InvalidInput("config_unknown_key", f"unknown workload key: {', '.join(unknown)}")
     network = raw.get("network", "none")
     if network not in NETWORKS:
         raise InvalidInput(
             "config_invalid", f"workload network must be one of: {', '.join(NETWORKS)}"
         )
-    return Workload(network=network, secrets=_secrets(raw.get("secrets", {}), project))
+    delivery = raw.get("secret_delivery", SCRIPT_USER)
+    if delivery not in SECRET_DELIVERIES:
+        raise InvalidInput(
+            "config_invalid",
+            f"workload secret_delivery must be one of: {', '.join(SECRET_DELIVERIES)}",
+        )
+    return Workload(
+        network=network,
+        secrets=_secrets(raw.get("secrets", {}), project),
+        secret_delivery=delivery,
+    )
 
 
 def parse_config(raw: dict[str, Any]) -> Config:
@@ -357,6 +375,8 @@ class Request:
     network: str = "none"  # from the configuration's [workload], never from the request
     secrets: tuple[SecretRef, ...] = ()  # named by the request, allowed by the configuration
     labels: tuple[tuple[str, str], ...] = ()  # the caller's, sorted; never read by this tool
+    # From the configuration's [workload]; only means something with secrets.
+    secret_delivery: str = SCRIPT_USER
 
     @property
     def provider_timeout_s(self) -> int:
@@ -396,6 +416,8 @@ class Request:
             identity["network"] = self.network
         if self.secrets:
             identity["secrets"] = [[item.name, item.reference] for item in self.secrets]
+            if self.secret_delivery != SCRIPT_USER:
+                identity["secret_delivery"] = self.secret_delivery
         if self.labels:  # the same key with other labels is another request
             identity["labels"] = [list(item) for item in self.labels]
         text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
@@ -542,6 +564,7 @@ def build_request(
     if len(script_file.data) + sum(len(item.data) for item in input_files) > limit:
         raise PolicyRefused("input_too_large", f"inputs are above {policy.max_input_mib} MiB")
 
+    chosen = choose_secrets(config, secrets)
     request = Request(
         script=script_file,
         inputs=input_files,
@@ -554,8 +577,10 @@ def build_request(
         cost_limit=cost_limit,
         provider_stop_test=provider_stop_test,
         network=config.workload.network,
-        secrets=choose_secrets(config, secrets),
+        secrets=chosen,
         labels=parse_labels(labels),
+        # Without secrets there is nothing to deliver, so the job stays as it was.
+        secret_delivery=config.workload.secret_delivery if chosen else SCRIPT_USER,
     )
     check_totals(policy, request)
     needed = request.input_volume_mib + request.work_volume_mib + SCRIPT_MEMORY_MIB

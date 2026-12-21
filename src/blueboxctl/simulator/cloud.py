@@ -152,6 +152,7 @@ class FakeCloud:
                 "grace": 10,
                 "tidy": self.tidy,
                 "network": spec.network,
+                "secret_delivery": spec.secret_delivery,
                 # Where each value is kept, never the value: this goes on a command line.
                 "secrets": {
                     alias: str(self._secret(secret, version))
@@ -330,6 +331,8 @@ def play_provider(plan: dict[str, Any]) -> None:
             ]
             if plan.get("network", "none") != "none":  # as the job's command line says
                 command += ["--network", plan["network"]]
+            if plan.get("secret_delivery", "script-user") != "script-user":
+                command += ["--secret-delivery", plan["secret_delivery"]]
             mount_secrets(Path(box_of(record, index)), plan.get("secrets", {}))
             running[index] = (
                 subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True),

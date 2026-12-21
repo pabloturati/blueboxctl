@@ -9,12 +9,18 @@ file is uploaded on its own. It has two roles:
   It checks the isolation, starts the script and records its exit code.
 
 Secrets, if the request named any, are mounted by the job for the outer part only. It
-copies each value into the sandbox's read-only, in-memory input volume, and never writes it
-anywhere else. Inside, the script and everything it starts can read those files.
+copies each value for the sandbox, and never writes it anywhere else. By default
+("script-user") the copy goes to a hand-off folder in the work volume; before the script
+starts, the inner part moves each value into a private folder (0700, files 0400) of its own
+user, the one that runs the script, removes the hand-off copy and checks that it is gone.
+With ``--secret-delivery any-sandbox-user`` the copy stays in the read-only input volume,
+readable by every user in the sandbox (0444). Either way the script and everything it
+starts can read the values. The inner part records users, modes and owners, never a value.
 
 The job may add ``--network internet`` to the outer part's command line, if the owner's
 configuration allows it. Then the sandbox may reach the internet, and only the internet
 check is left out; the metadata server and the Google API address must still not answer.
+The inner part then records what each check met: refused, unreachable or a timeout.
 
 There is no path that runs the script outside the sandbox. What the inner part writes is
 a claim: the script runs as the same user and could forge it, but only about itself.
@@ -23,6 +29,7 @@ a claim: the script runs as the same user and could forge it, but only about its
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -34,6 +41,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,8 +78,12 @@ SCRATCH = "/tmp"  # noqa: S108 - private to the sandbox, in memory, gone with it
 # secrets that the owner's configuration lists and the request names.
 SECRETS_HOST = "/bluebox/secrets"
 SECRET_FILE = "value"  # noqa: S105 - a file name, not a value
-SECRETS = "secrets"  # the folder in the sandbox's input volume
+SECRETS = "secrets"  # the folder in the sandbox's input volume (any-sandbox-user)
+HANDOFF = "handoff"  # the folder in the sandbox's work volume (script-user)
+PRIVATE_PREFIX = "bluebox-secrets-"  # the script user's own folder in the sandbox's /tmp
 MAX_SECRET_BYTES = 64 * 1024
+DELIVERY_OPTION = "--secret-delivery"
+DELIVERIES = ("script-user", "any-sandbox-user")
 
 # Set in the runner's own environment. Seen in the sandbox, it proves inheritance.
 MARKER = "BLUEBOX_RUNNER_MARKER"
@@ -96,6 +108,11 @@ NETWORKS = ("none", "internet")
 EGRESS_CLOSED = {name: address for name, address in CLOSED.items() if name != INTERNET} | {
     "the metadata server's IPv6 address": ("fd20:ce::254", 80),
 }
+PROBE_S = 1.0
+# With the network on, a check that timed out is tried once more, for longer: a timeout
+# cannot tell "blocked" from "slow". It still counts as closed, as before; it is recorded.
+EGRESS_RETRY_S = 3.0
+PROBE_KINDS = ("connected", "refused", "unreachable", "timeout", "error")
 MAX_STATUS_BYTES = 64 * 1024
 MAX_FOLDERS = 1000  # apart from the file limit, because they hold no data
 MAX_LOG_LINES = 10_000  # per task, on top of the size limit: each line is one log entry
@@ -237,13 +254,28 @@ def path_visible(path: str) -> bool:
     return os.path.lexists(path)
 
 
-def can_connect(address: tuple[str, int]) -> bool:
-    """Open and close a connection. Sends nothing and reads nothing."""
+_UNREACHABLE = (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT)
+
+
+def probe(address: tuple[str, int], timeout: float = PROBE_S) -> str:
+    """Open and close a connection, and say what happened. Sends nothing and reads nothing.
+
+    Only "connected" counts as reachable. A timeout counts as closed: with no network that
+    is what a blocked address does, and with the network on it is recorded as ambiguous.
+    """
     try:
-        socket.create_connection(address, timeout=1.0).close()
-    except OSError:
-        return False
-    return True
+        socket.create_connection(address, timeout=timeout).close()
+    except TimeoutError:
+        return "timeout"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError as error:
+        return "unreachable" if error.errno in _UNREACHABLE else "error"
+    return "connected"
+
+
+def can_connect(address: tuple[str, int]) -> bool:
+    return probe(address) == "connected"
 
 
 def can_write(folder: str) -> bool:
@@ -257,10 +289,13 @@ def can_write(folder: str) -> bool:
     return True
 
 
-def isolation_problems(hidden: list[str], network: str = "none") -> list[str]:
+def isolation_problems(
+    hidden: list[str], network: str = "none", seen: dict[str, str] | None = None
+) -> list[str]:
     """Cheap checks before every script. Finding nothing is not proof of isolation.
 
     With ``network`` "internet" only the internet check is left out. Everything else stays.
+    ``seen`` receives what each network check met.
     """
     problems = []
     if any(path_visible(path) for path in hidden):
@@ -277,8 +312,23 @@ def isolation_problems(hidden: list[str], network: str = "none") -> list[str]:
         problems.append("the input folder is writable")
     closed = CLOSED if network == "none" else EGRESS_CLOSED
     with ThreadPoolExecutor(len(closed)) as pool:  # together, so the check stays near 1 s
-        reached = list(pool.map(can_connect, closed.values()))
-    problems += [f"{name} is reachable" for name, yes in zip(closed, reached, strict=True) if yes]
+        kinds = list(pool.map(probe, closed.values()))
+        if network != "none":  # never shorter or looser than the first try
+            again = [
+                pool.submit(probe, address, EGRESS_RETRY_S) if kind == "timeout" else None
+                for kind, address in zip(kinds, closed.values(), strict=True)
+            ]
+            kinds = [
+                kind if later is None else later.result()
+                for kind, later in zip(kinds, again, strict=True)
+            ]
+    if seen is not None:
+        seen.update(zip(closed, kinds, strict=True))
+    problems += [
+        f"{name} is reachable"
+        for name, kind in zip(closed, kinds, strict=True)
+        if kind == "connected"
+    ]
     return problems
 
 
@@ -293,17 +343,124 @@ def write_status(value: dict[str, Any]) -> None:
     side.replace(folder / "status.json")
 
 
+class SecretProblem(Exception):
+    """The secrets cannot be given to the script as asked. Names only, never a value."""
+
+    def __init__(self, stage: str, names: list[str], record: dict[str, Any] | None = None) -> None:
+        super().__init__(stage)
+        self.stage, self.names, self.record = stage, names, record
+
+
+def file_facts(path: Path) -> dict[str, Any]:
+    """Mode, owner and group, as seen here. Never the content."""
+    info = path.lstat()
+    return {"mode": f"{stat.S_IMODE(info.st_mode):04o}", "uid": info.st_uid, "gid": info.st_gid}
+
+
+def user_facts() -> dict[str, Any]:
+    """Who this part runs as, the user that also runs the script, and who else is here."""
+    found: dict[str, Any] = {
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "euid": os.geteuid(),
+        "egid": os.getegid(),
+        "processes": None,
+        "process_uids": None,
+    }
+    with contextlib.suppress(OSError):
+        users = set()
+        count = 0
+        for status in Path("/proc").glob("[0-9]*/status"):
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                line = next(x for x in status.read_text().splitlines() if x.startswith("Uid:"))
+                users.add(int(line.split()[1]))
+                count += 1
+        if count:
+            found["processes"], found["process_uids"] = count, sorted(users)[:50]
+    return found
+
+
+def take_secrets(names: list[str]) -> tuple[str, dict[str, Any]]:
+    """Move each value into a private folder of this user, the one that runs the script.
+
+    The outer part left a copy of each in the work volume's hand-off folder, readable by
+    any user, because it cannot know this user. Each copy is removed here, and checked gone,
+    before the script starts. The private folder is on the sandbox's own /tmp.
+    """
+    handoff = Path(INSIDE_WORK) / HANDOFF
+    private = Path(tempfile.mkdtemp(prefix=PRIVATE_PREFIX, dir=SCRATCH))  # 0700
+    files: dict[str, Any] = {}
+    for name in names:
+        if not NAME.fullmatch(name):
+            raise SecretProblem("secrets_unreadable", ["?"])
+        source = handoff / name
+        try:
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+                value = handle.read(MAX_SECRET_BYTES + 1)
+        except OSError:
+            raise SecretProblem("secrets_unreadable", [name]) from None
+        if len(value) > MAX_SECRET_BYTES:
+            raise SecretProblem("secrets_unreadable", [name])
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        try:
+            with os.fdopen(os.open(private / name, flags, 0o400), "wb") as handle:
+                handle.write(value)
+            os.unlink(source)
+        except OSError:
+            raise SecretProblem("secrets_handoff_failed", [name]) from None
+        if os.path.lexists(source):
+            raise SecretProblem("secrets_handoff_failed", [name])
+        files[name] = file_facts(private / name)
+    folder = file_facts(private)
+    record: dict[str, Any] = {"delivery": "script-user", "folder": folder, "files": files}
+    record |= user_facts() | {"handoff_removed": True}
+    wrong = [
+        name
+        for name, facts in files.items()
+        if facts["mode"] != "0400" or facts["uid"] != os.geteuid()
+    ]
+    if wrong or folder["mode"] != "0700" or folder["uid"] != os.geteuid():
+        raise SecretProblem("secrets_handoff_failed", wrong or ["the folder"], record)
+    return str(private), record
+
+
+def shared_secrets(names: list[str]) -> tuple[str, dict[str, Any]]:
+    """The owner chose "any-sandbox-user": the files stay where every user here can read."""
+    folder = Path(INSIDE_INPUT) / SECRETS
+    if unreadable := [name for name in names if not readable(str(folder), name)]:
+        raise SecretProblem("secrets_unreadable", unreadable)
+    record = {
+        "delivery": "any-sandbox-user",
+        "folder": file_facts(folder),
+        "files": {name: file_facts(folder / name) for name in names},
+    }
+    return str(folder), record | user_facts()
+
+
 def inside() -> int:
     task = json.loads((Path(INSIDE_INPUT) / "task.json").read_text("utf-8"))
     if not task["enforce"]:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if problems := isolation_problems(task["hidden"], task.get("network", "none")):
-        write_status({"stage": "isolation_failed", "problems": problems})
+    network = task.get("network", "none")
+    seen: dict[str, str] = {}
+    # Recorded only for runs with opt-in access, so a default run's status is as it was.
+    facts: dict[str, Any] = {"probes": seen} if network != "none" else {}
+    if problems := isolation_problems(task["hidden"], network, seen):
+        write_status({"stage": "isolation_failed", "problems": problems} | facts)
         return 1
-    secrets = f"{INSIDE_INPUT}/{SECRETS}"
-    if unreadable := [name for name in task.get("secrets", []) if not readable(secrets, name)]:
-        write_status({"stage": "secrets_unreadable", "problems": unreadable})
-        return 1
+    names = task.get("secrets", [])
+    folder = None
+    if names:
+        delivery = task.get("secret_delivery", "script-user")
+        try:
+            folder, facts["secret_delivery"] = (
+                take_secrets(names) if delivery == "script-user" else shared_secrets(names)
+            )
+        except SecretProblem as problem:
+            if problem.record is not None:
+                facts["secret_delivery"] = problem.record
+            write_status({"stage": problem.stage, "problems": problem.names} | facts)
+            return 1
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": SCRATCH,
@@ -315,9 +472,9 @@ def inside() -> int:
         "BLUEBOX_TASK_INDEX": str(task["index"]),
         "BLUEBOX_TASK_COUNT": str(task["count"]),
     }
-    if task.get("secrets"):
-        environment["BLUEBOX_SECRETS_DIR"] = secrets  # the folder, never a value
-    write_status({"stage": "started"})
+    if folder is not None:
+        environment["BLUEBOX_SECRETS_DIR"] = folder  # the folder, never a value
+    write_status({"stage": "started"} | facts)
     started = time.monotonic()
     process = subprocess.Popen(
         [sys.executable, "-u", f"{INSIDE_INPUT}/{task['script']}"],
@@ -344,6 +501,7 @@ def inside() -> int:
             "timed_out": timed_out,
             "script_ms": round((time.monotonic() - started) * 1000),
         }
+        | facts
     )
     return 0
 
@@ -367,6 +525,50 @@ def read_status(work: Path) -> dict[str, Any]:
 
 def whole_number(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _id(value: Any) -> int | None:
+    return value if whole_number(value) and 0 <= value < 2**32 else None
+
+
+def _stat(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    mode = value.get("mode")
+    return {
+        "mode": mode if isinstance(mode, str) and re.fullmatch(r"[0-7]{4}", mode) else None,
+        "uid": _id(value.get("uid")),
+        "gid": _id(value.get("gid")),
+    }
+
+
+def clean_facts(claim: dict[str, Any]) -> dict[str, Any]:
+    """What the inner part recorded, rebuilt from known keys and plain values only."""
+    found: dict[str, Any] = {}
+    probes = claim.get("probes")
+    if isinstance(probes, dict):
+        found["probes"] = {
+            name: kind
+            for name, kind in probes.items()
+            if name in EGRESS_CLOSED and kind in PROBE_KINDS
+        }
+    record = claim.get("secret_delivery")
+    if isinstance(record, dict):
+        files = record.get("files")
+        uids = record.get("process_uids")
+        found["secret_delivery"] = {
+            "delivery": record.get("delivery") if record.get("delivery") in DELIVERIES else None,
+            "folder": _stat(record.get("folder")),
+            "files": {
+                name: _stat(value)
+                for name, value in (files.items() if isinstance(files, dict) else [])
+                if isinstance(name, str) and NAME.fullmatch(name)
+            },
+            "handoff_removed": record.get("handoff_removed") is True,
+            "processes": _id(record.get("processes")),
+            "process_uids": [_id(item) for item in uids[:50]] if isinstance(uids, list) else None,
+        } | {key: _id(record.get(key)) for key in ("uid", "gid", "euid", "egid")}
+    return found
 
 
 class Sandbox:
@@ -444,10 +646,16 @@ class Sandbox:
 
 class Runner:
     def __init__(
-        self, input_dir: Path, output_dir: Path, env: dict[str, str], network: str = "none"
+        self,
+        input_dir: Path,
+        output_dir: Path,
+        env: dict[str, str],
+        network: str = "none",
+        delivery: str = "script-user",
     ) -> None:
         self.began = time.monotonic()
-        self.network = network  # from the job's own command line
+        self.network = network  # both from the job's own command line
+        self.delivery = delivery
         self.input_dir = input_dir
         self.spec: dict[str, Any] = json.loads((input_dir / "spec.json").read_text("utf-8"))
         self.index = int(env.get("CLOUD_RUN_TASK_INDEX", "0"))
@@ -486,6 +694,8 @@ class Runner:
         # Both must agree: the job, which the bucket cannot change, and the specification.
         if self.spec.get("network", "none") != self.network:
             raise Rejected("the network mode of the job and the specification differ")
+        if self.spec.get("secret_delivery", "script-user") != self.delivery:
+            raise Rejected("the secret delivery of the job and the specification differ")
         stage, work = Path(HOST_INPUT), Path(HOST_WORK)
         (stage / "inputs").mkdir(mode=0o755)
         for relative, expected in self.spec["files"].items():
@@ -498,7 +708,7 @@ class Runner:
             if sha256_file(target) != expected:
                 raise Rejected(f"{relative} does not match its hash")
         names = self.spec.get("secrets", [])
-        self.stage_secrets(stage, names)
+        self.stage_secrets(stage, work, names)
         shutil.copyfile(__file__, stage / "runner.py")
         (stage / "runner.py").chmod(0o644)
         write_json(
@@ -511,6 +721,7 @@ class Runner:
                 "enforce": self.enforce,
                 "network": self.network,
                 "secrets": names,
+                "secret_delivery": self.delivery,
                 "hidden": [
                     str(self.input_dir),
                     str(self.output_dir),
@@ -525,13 +736,16 @@ class Runner:
             (work / name).mkdir()
             (work / name).chmod(0o777)  # the sandbox may use another user ID
 
-    def stage_secrets(self, stage: Path, names: list[str]) -> None:
-        """Copy each mounted secret into the sandbox's input volume.
+    def stage_secrets(self, stage: Path, work: Path, names: list[str]) -> None:
+        """Copy each mounted secret for the sandbox.
 
         The job mounts exactly the requested secrets, and the specification names them; both
         must agree. A value is never hashed, printed or written anywhere else, and no message
-        here holds one. The files are readable by any user, like the script, because the
-        sandbox may use another user ID. Only this runner and the sandbox see that volume.
+        here holds one. The copy is readable by any user (0444), because this part cannot
+        know the sandbox's user. By default it goes to a hand-off folder in the work volume,
+        and the inner part moves it into a private folder before the script starts. With
+        "any-sandbox-user" it stays in the read-only input volume, where every user in the
+        sandbox can read it. Only this runner and the sandbox see either volume.
         """
         host = Path(SECRETS_HOST)
         mounted = sorted(path.name for path in host.iterdir()) if host.is_dir() else []
@@ -539,7 +753,8 @@ class Runner:
             raise Rejected("the secrets of the job and the specification differ")
         if not names:
             return
-        folder = stage / SECRETS
+        shared = self.delivery == "any-sandbox-user"
+        folder = stage / SECRETS if shared else work / HANDOFF
         folder.mkdir(mode=0o700)  # opened up once every file is written
         for name in names:
             if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -555,7 +770,21 @@ class Runner:
             with os.fdopen(os.open(folder / name, flags, 0o400), "wb") as handle:
                 handle.write(value)
             (folder / name).chmod(0o444)
-        folder.chmod(0o555)
+        # The input volume is read-only in the sandbox. The hand-off folder must let the
+        # inner part, which may be another user, remove the files.
+        folder.chmod(0o555 if shared else 0o777)
+
+    def handoff_left(self) -> None:
+        """After the sandbox has ended: what the hand-off folder still holds, then remove it."""
+        handoff = Path(HOST_WORK) / HANDOFF
+        if not handoff.is_dir() or handoff.is_symlink():
+            return
+        with contextlib.suppress(OSError):
+            left = len(list(handoff.iterdir()))
+            # Seen by this part itself, even if the inner part recorded nothing.
+            record = self.result.setdefault("secret_delivery", {"delivery": self.delivery})
+            record["handoff_left_after_run"] = left
+        shutil.rmtree(handoff, ignore_errors=True)
 
     def execute(self) -> None:
         """Run the script in the sandbox until it ends, or a limit or stop request."""
@@ -572,7 +801,10 @@ class Runner:
         began = time.monotonic()
         sandbox.delete()  # only after this are the output files safe to read
         timings["delete_ms"] = round((time.monotonic() - began) * 1000)
-        self.settle(status, read_status(work))
+        try:
+            self.settle(status, read_status(work))
+        finally:
+            self.handoff_left()
 
     def watch(self, process: subprocess.Popen[bytes], work: Path) -> str | None:
         """Why the runner ended the script, or None if the command ended by itself."""
@@ -608,8 +840,14 @@ class Runner:
     def settle(self, status: str | None, claim: dict[str, Any]) -> None:
         """Combine what the runner saw with what the inner part recorded."""
         stage = claim.get("stage")
+        if self.spec.get("secrets") or self.network != "none":
+            self.result |= clean_facts(claim)
         if stage == "secrets_unreadable":
             raise SandboxError("sandbox_failed", "the secret files cannot be read in the sandbox")
+        if stage == "secrets_handoff_failed":
+            raise SandboxError(
+                "sandbox_failed", "the secrets could not be moved to the script user's own folder"
+            )
         if stage == "isolation_failed":
             listed = claim.get("problems")
             found = [str(item)[:100] for item in (listed if isinstance(listed, list) else [])][:10]
@@ -685,16 +923,33 @@ class Runner:
         return code if isinstance(code, int) and 0 < code < 126 else 1
 
 
+def options(arguments: list[str]) -> dict[str, str] | None:
+    """The job's own options after the two folders: each known one at most once."""
+    allowed = {NETWORK_OPTION: NETWORKS, DELIVERY_OPTION: DELIVERIES}
+    if len(arguments) < 2 or len(arguments) % 2:
+        return None
+    found: dict[str, str] = {}
+    for option, value in zip(arguments[2::2], arguments[3::2], strict=True):
+        if option in found or value not in allowed.get(option, ()):
+            return None
+        found[option] = value
+    return found
+
+
 def main(arguments: list[str]) -> int:
     if arguments == ["--inside"]:
         return inside()
-    network = "none"
-    if len(arguments) == 4 and arguments[2] == NETWORK_OPTION and arguments[3] in NETWORKS:
-        network = arguments[3]
-    elif len(arguments) != 2:
+    chosen = options(arguments)
+    if chosen is None:
         print("[runner] refused: unknown arguments", flush=True)
         return 1
-    runner = Runner(Path(arguments[0]), Path(arguments[1]), dict(os.environ), network)
+    runner = Runner(
+        Path(arguments[0]),
+        Path(arguments[1]),
+        dict(os.environ),
+        chosen.get(NETWORK_OPTION, "none"),
+        chosen.get(DELIVERY_OPTION, "script-user"),
+    )
     if not runner.enforce:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     else:

@@ -325,6 +325,8 @@ _WARNINGS = {
     "sandbox's network isolation is off, and that traffic is not bounded by the estimate",
     "workload_secrets": "the script, and every process it starts, can read the requested "
     "secrets; they reach no file, log or record of this tool unless the script puts them there",
+    "workload_secrets_any_sandbox_user": "the configuration's secret_delivery lets EVERY user "
+    "in the sandbox read the secrets, not only the script's; use it only with made-up values",
 }
 _EXAMPLE_CONFIG = "example_configuration"
 _WARNINGS[_EXAMPLE_CONFIG] = (
@@ -578,7 +580,14 @@ def _access_line(access: dict[str, Any]) -> str | None:
     network, secrets = access.get("network", "none"), access.get("secrets") or []
     if network == "none" and not secrets:
         return None
-    parts = [f"network: {network}"] + ([f"secrets: {', '.join(secrets)}"] if secrets else [])
+    readers = (
+        ", readable by any user in the sandbox"
+        if access.get("secret_delivery") == "any-sandbox-user"
+        else ""
+    )
+    parts = [f"network: {network}"] + (
+        [f"secrets: {', '.join(secrets)}{readers}"] if secrets else []
+    )
     return f"Access      {'; '.join(parts)} (from the configuration's [workload])"
 
 

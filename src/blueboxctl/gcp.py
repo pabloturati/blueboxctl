@@ -33,6 +33,8 @@ from .config import (
     NETWORKS,
     RESERVED_LABELS,
     RUNNER_MARGIN_S,
+    SCRIPT_USER,
+    SECRET_DELIVERIES,
     SECRET_ID,
     SECRET_NAME,
     Config,
@@ -58,6 +60,7 @@ from .provider import (
     run_prefix,
 )
 from .runner import (
+    DELIVERY_OPTION,
     HOST_INPUT,
     HOST_WORK,
     INPUT_VOLUME,
@@ -110,10 +113,17 @@ def translated() -> Iterator[None]:
         raise ProviderAmbiguous("provider_unclear", type(error).__name__) from error
 
 
-def runner_arguments(network: str) -> list[str]:
-    """The runner's command line. The network mode is part of the job, not of the bucket."""
+def runner_arguments(network: str, delivery: str = SCRIPT_USER) -> list[str]:
+    """The runner's command line. These modes are part of the job, not of the bucket.
+
+    Each is added only when it is not the default, so a default job is as it always was.
+    """
     arguments = ["-I", f"{INPUT_MOUNT}/runner.py", INPUT_MOUNT, OUTPUT_MOUNT]
-    return arguments if network == "none" else [*arguments, NETWORK_OPTION, network]
+    if network != "none":
+        arguments += [NETWORK_OPTION, network]
+    if delivery != SCRIPT_USER:
+        arguments += [DELIVERY_OPTION, delivery]
+    return arguments
 
 
 def build_job(spec: JobSpec) -> run_v2.Job:
@@ -146,7 +156,7 @@ def build_job(spec: JobSpec) -> run_v2.Job:
         image=spec.image,
         sandbox_launcher=True,
         command=["python3"],
-        args=runner_arguments(spec.network),
+        args=runner_arguments(spec.network, spec.secret_delivery),
         resources=run_v2.ResourceRequirements(
             limits={"cpu": str(spec.cpu), "memory": f"{spec.memory_mib}Mi"}
         ),
@@ -216,7 +226,12 @@ def expected_job(spec: JobSpec) -> dict[str, Any]:
                 "sandbox_launcher": True,
                 "command": ["python3"],
                 "args": ["-I", "/bluebox/in/runner.py", "/bluebox/in", "/bluebox/out"]
-                + ([] if spec.network == "none" else ["--network", spec.network]),
+                + ([] if spec.network == "none" else ["--network", spec.network])
+                + (
+                    []
+                    if spec.secret_delivery == SCRIPT_USER
+                    else ["--secret-delivery", spec.secret_delivery]
+                ),
                 "resources": {
                     "limits": {"cpu": str(spec.cpu), "memory": f"{spec.memory_mib}Mi"},
                 },
@@ -290,10 +305,14 @@ def check_job(job: run_v2.Job, spec: JobSpec) -> None:
         and 1 <= spec.memory_mib <= HARD_MAX_MEMORY_MIB
         and 1 <= spec.provider_timeout_s <= HARD_MAX_TIMEOUT_S + RUNNER_MARGIN_S
         and spec.network in NETWORKS
+        and spec.secret_delivery in SECRET_DELIVERIES
+        and (spec.secret_delivery == SCRIPT_USER or bool(spec.secrets))
         and len(spec.secrets) <= MAX_SECRETS
         and len({name for name, _, _ in spec.secrets}) == len(spec.secrets)
         and all(
-            SECRET_NAME.fullmatch(name) and SECRET_ID.fullmatch(secret) and version.isdecimal()
+            SECRET_NAME.fullmatch(name)
+            and SECRET_ID.fullmatch(secret)
+            and re.fullmatch(r"[1-9][0-9]{0,9}", version)
             for name, secret, version in spec.secrets
         )
         and re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", spec.image)
@@ -457,11 +476,17 @@ class GoogleProvider:
         job = build_job(spec)
         check_job(job, spec)
         config = self.config
-        configured = (config.image, config.worker_identity, config.bucket, config.workload.network)
+        delivery = config.workload.secret_delivery if spec.secrets else SCRIPT_USER
+        configured = (
+            config.image,
+            config.worker_identity,
+            config.bucket,
+            config.workload.network,
+            delivery,
+        )
         allowed = {(item.name, item.secret, item.version) for item in config.workload.secrets}
-        if (spec.image, spec.worker_identity, spec.bucket, spec.network) != configured or not (
-            set(spec.secrets) <= allowed
-        ):
+        found = (spec.image, spec.worker_identity, spec.bucket, spec.network, spec.secret_delivery)
+        if found != configured or not set(spec.secrets) <= allowed:
             raise ProviderError(
                 "unsafe_job", "the job does not match the configuration; it was not sent"
             )

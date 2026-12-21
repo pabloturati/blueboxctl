@@ -198,10 +198,14 @@ def inside(mounts: dict[str, str]) -> int:
     internet = runner.CLOSED[runner.INTERNET]
     egress = os.environ["EGRESS"] == "1"
 
-    def can_connect(address: tuple[str, int]) -> bool:
-        return fault in ("network_open", f"open {address[0]}") or (egress and address == internet)
+    def probe(address: tuple[str, int], timeout: float = 1.0) -> str:
+        if fault in ("network_open", f"open {address[0]}") or (egress and address == internet):
+            return "connected"
+        if fault == f"slow {address[0]}":  # a timeout first, then an answer on the retry
+            return "connected" if timeout > 1.0 else "timeout"
+        return "timeout" if fault == "probes_time_out" else "unreachable"
 
-    runner.can_connect = can_connect
+    runner.probe = probe
     # As seen live: the provider sets these two, and no other, in a template sandbox.
     os.environ["CLOUD_RUN_TASK_INDEX"] = "x" if fault == "odd_counter" else "0"
     os.environ["CLOUD_RUN_TASK_ATTEMPT"] = "0"
@@ -210,8 +214,12 @@ def inside(mounts: dict[str, str]) -> int:
     if fault == "marker_inherited":
         os.environ[runner.MARKER] = "1"
     if fault == "secret_unreadable":  # as if the sandbox's user could not read them
-        for path in Path(mounts[INSIDE_INPUT], runner.SECRETS).glob("*"):
+        shared = Path(mounts[INSIDE_INPUT], runner.SECRETS).glob("*")
+        handed = Path(mounts[INSIDE_WORK], runner.HANDOFF).glob("*")
+        for path in [*shared, *handed]:
             path.chmod(0)
+    if fault == "handoff_stuck":  # as if the sandbox's user could not remove the shared copy
+        Path(mounts[INSIDE_WORK], runner.HANDOFF).chmod(0o555)
     if fault == "killed_inside":
         real = runner.write_status
 

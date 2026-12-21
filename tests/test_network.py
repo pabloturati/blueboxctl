@@ -8,6 +8,7 @@ until a live check: see docs/provider-assumptions.md (A32 to A34).
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 from collections.abc import Iterator
@@ -242,11 +243,11 @@ def test_the_launcher_is_asked_for_egress_only_in_internet_mode(
 def test_only_the_internet_check_is_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
     tried: list[tuple[str, int]] = []
 
-    def connect(address: tuple[str, int]) -> bool:
+    def connect(address: tuple[str, int], timeout: float = runner.PROBE_S) -> str:
         tried.append(address)
-        return True
+        return "connected"
 
-    monkeypatch.setattr(runner, "can_connect", connect)
+    monkeypatch.setattr(runner, "probe", connect)
     problems = [item for item in runner.isolation_problems([], "internet") if "reach" in item]
     assert problems == [
         "the metadata server is reachable",
@@ -258,6 +259,64 @@ def test_only_the_internet_check_is_left_out(monkeypatch: pytest.MonkeyPatch) ->
     tried.clear()
     assert "the internet is reachable" in runner.isolation_problems([], "none")
     assert sorted(tried) == sorted(runner.CLOSED.values())
+
+
+class Opened:
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("outcome", "kind"),
+    [
+        (Opened(), "connected"),
+        (TimeoutError(), "timeout"),
+        (ConnectionRefusedError(), "refused"),
+        (OSError(errno.ENETUNREACH, "x"), "unreachable"),
+        (OSError(errno.EHOSTUNREACH, "x"), "unreachable"),
+        (OSError(errno.EADDRNOTAVAIL, "x"), "unreachable"),
+        (OSError(errno.EACCES, "x"), "error"),
+    ],
+)
+def test_each_check_says_what_it_met(
+    monkeypatch: pytest.MonkeyPatch, outcome: object, kind: str
+) -> None:
+    def connection(address: tuple[str, int], timeout: float) -> object:
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(runner.socket, "create_connection", connection)
+    assert runner.probe(runner.METADATA_SERVER) == kind
+    assert runner.can_connect(runner.METADATA_SERVER) is (kind == "connected")
+
+
+@pytest.mark.parametrize(("first", "second"), [("timeout", "connected"), ("timeout", "timeout")])
+def test_with_the_internet_a_timeout_is_tried_again_for_longer(
+    monkeypatch: pytest.MonkeyPatch, first: str, second: str
+) -> None:
+    """A timeout cannot tell blocked from slow: try once more, never shorter, and record."""
+    tried: list[tuple[tuple[str, int], float]] = []
+
+    def probe(address: tuple[str, int], timeout: float = runner.PROBE_S) -> str:
+        tried.append((address, timeout))
+        if address != runner.METADATA_SERVER:
+            return "unreachable"
+        return first if timeout == runner.PROBE_S else second
+
+    monkeypatch.setattr(runner, "probe", probe)
+    seen: dict[str, str] = {}
+    problems = runner.isolation_problems([], "internet", seen)
+    assert (runner.METADATA_SERVER, runner.EGRESS_RETRY_S) in tried
+    assert runner.EGRESS_RETRY_S > runner.PROBE_S
+    assert len(tried) == len(runner.EGRESS_CLOSED) + 1, "only the timeout is tried again"
+    assert seen["the metadata server"] == second
+    assert ("the metadata server is reachable" in problems) is (second == "connected")
+    tried.clear()
+    seen.clear()
+    runner.isolation_problems([], "none", seen)
+    assert all(timeout == runner.PROBE_S for _, timeout in tried), "no network: as before"
+    assert set(seen) == set(runner.CLOSED)
 
 
 def start_online(box: Box) -> None:
@@ -272,6 +331,46 @@ def test_the_script_runs_with_the_internet_open(box: Box) -> None:
     assert result["status"] == "succeeded"
     assert b"SCRIPT RAN" in box.log
     assert egress_asked(box.root / "box-1") == [True]
+
+
+def test_with_the_internet_each_check_is_recorded(box: Box) -> None:
+    start_online(box)
+    result = box.run(RAN, network="internet")
+    assert result["status"] == "succeeded"
+    assert result["probes"] == {name: "unreachable" for name in runner.EGRESS_CLOSED}
+
+
+def test_a_slow_answer_is_caught_on_the_second_try(box: Box) -> None:
+    start_online(box)
+    result = box.run(RAN, {"FAKE_SANDBOX_FAULT": "slow 169.254.169.254"}, network="internet")
+    assert (result["status"], result["reason"]) == (
+        "isolation_failed",
+        "the metadata server is reachable",
+    )
+    assert result["probes"]["the metadata server"] == "connected"
+    assert b"SCRIPT RAN" not in box.log
+
+
+def test_timeouts_are_recorded_and_still_count_as_closed(box: Box) -> None:
+    start_online(box)
+    result = box.run(RAN, {"FAKE_SANDBOX_FAULT": "probes_time_out"}, network="internet")
+    assert result["status"] == "succeeded"
+    assert set(result["probes"].values()) == {"timeout"}
+
+
+def test_without_the_internet_nothing_new_is_recorded(box: Box) -> None:
+    result = box.run(RAN)
+    assert result["status"] == "succeeded"
+    assert "probes" not in result
+    assert "secret_delivery" not in result
+
+
+def test_the_recorded_checks_reach_the_report(bench: Bench) -> None:
+    bench.config = parse_config(RAW_CONFIG | {"workload": {"network": "internet"}})
+    lifecycle = bench.lifecycle()
+    record = lifecycle.finish(lifecycle.submit(bench.request(), bench.out()).run_id)
+    (task,) = record.data["workload"]["tasks"]
+    assert task["probes"] == {name: "unreachable" for name in runner.EGRESS_CLOSED}
 
 
 @pytest.mark.parametrize(

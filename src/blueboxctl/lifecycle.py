@@ -25,7 +25,9 @@ from typing import Any, ParamSpec, TypeVar
 
 from . import __version__, results
 from .config import (
+    ANY_SANDBOX_USER,
     ISOLATION,
+    SCRIPT_USER,
     SHUTDOWN_S,
     START_WINDOW_S,
     STARTUP_ALLOWANCE_S,
@@ -181,12 +183,18 @@ NO_ACCESS: dict[str, Any] = {"network": "none", "secrets": []}
 
 
 def access(request: Request) -> dict[str, Any]:
-    return {"network": request.network, "secrets": [item.name for item in request.secrets]}
+    found = {"network": request.network, "secrets": [item.name for item in request.secrets]}
+    if request.secrets:  # only then: a default run's record and report stay as they were
+        found["secret_delivery"] = request.secret_delivery
+    return found
 
 
 def access_warnings(request: Request) -> list[str]:
     warnings = ["workload_network_internet"] if request.network == "internet" else []
-    return warnings + (["workload_secrets"] if request.secrets else [])
+    warnings += ["workload_secrets"] if request.secrets else []
+    if request.secrets and request.secret_delivery == ANY_SANDBOX_USER:
+        warnings.append("workload_secrets_any_sandbox_user")
+    return warnings
 
 
 class Lifecycle:
@@ -381,6 +389,8 @@ class Lifecycle:
             spec["network"] = request.network  # the runner checks it against the job
         if request.secrets:  # names only; the runner checks them against the job's mounts
             spec["secrets"] = [item.name for item in request.secrets]
+            if request.secret_delivery != SCRIPT_USER:  # also on the job's command line
+                spec["secret_delivery"] = request.secret_delivery
         files["runner.py"] = RUNNER_PATH.read_bytes()
         uploads = {f"in/{name}": data for name, data in files.items()}
         uploads[SPEC_FILE] = json.dumps(spec, sort_keys=True).encode()
@@ -522,6 +532,7 @@ class Lifecycle:
             work_volume_mib=request.work_volume_mib,
             network=request.network,
             secrets=tuple((item.name, item.secret, item.version) for item in request.secrets),
+            secret_delivery=request.secret_delivery,
         )
         # Written before the call: after a crash here, the run is treated as maybe sent.
         record = self.ledger.update(run_id, "submitting", submitted_unix=self.clock.now())
@@ -818,6 +829,8 @@ class Lifecycle:
                         "environment": item.get("environment"),
                         "sandbox": item.get("sandbox"),
                     }
+                    # Only from runs with opt-in access: what the sandbox's own part saw.
+                    | {key: item[key] for key in results.ACCESS_FACTS if key in item}
                     for index, item in sorted(loaded.items())
                 ],
             },

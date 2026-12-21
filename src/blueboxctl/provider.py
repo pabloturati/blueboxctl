@@ -53,6 +53,8 @@ class JobSpec:
     network: str = "none"  # "internet" only if the configuration's [workload] allows it
     # (name, secret ID, version): references only. The job mounts each one for the runner.
     secrets: tuple[tuple[str, str, str], ...] = ()
+    # "any-sandbox-user" only if the configuration says so and there are secrets.
+    secret_delivery: str = "script-user"  # noqa: S105 - a mode's name, not a value
 
 
 @dataclass(frozen=True)

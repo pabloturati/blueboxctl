@@ -30,6 +30,12 @@ _STATUSES = {
 }
 
 
+# What the sandbox's own part saw, for runs with opt-in access only: how the secrets were
+# delivered (users, modes, owners; never a value) and what each network check met. Claims,
+# like the exit code: the script runs as the same user.
+ACCESS_FACTS = ("secret_delivery", "probes")
+
+
 class BadResult(Exception):
     """A task result that cannot be trusted."""
 
@@ -81,7 +87,7 @@ def parse_result(
         raise BadResult("the result file has a malformed attempt number")
     if result.get("script_ms") is not None and not _count(result["script_ms"]):
         raise BadResult("the result file has a malformed duration")
-    for key in ("environment", "sandbox"):  # reported as they are
+    for key in ("environment", "sandbox", *ACCESS_FACTS):  # reported as they are
         if not isinstance(result.get(key), dict | None):
             raise BadResult(f"the result file has a malformed {key}")
     files = result.get("files")

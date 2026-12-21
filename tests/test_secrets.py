@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 from collections.abc import Iterator
 from dataclasses import replace
@@ -41,21 +42,27 @@ SECRETS = RAW_CONFIG | {
         }
     }
 }
-# Reads the secret, and leaves only its hash and the file's mode where outputs go.
+# Reads the secret, and leaves only its hash, modes and owners where outputs go.
 READER = """
 import hashlib, json, os, pathlib, stat
 folder = pathlib.Path(os.environ["BLUEBOX_SECRETS_DIR"])
 path = folder / "api"
 value = path.read_bytes()
 out = pathlib.Path(os.environ["BLUEBOX_OUTPUT_DIR"])
+handoff = out.parent / "handoff"
 (out / "seen.json").write_text(json.dumps({
     "sha256": hashlib.sha256(value).hexdigest(),
     "mode": oct(stat.S_IMODE(path.stat().st_mode)),
     "names": sorted(p.name for p in folder.iterdir()),
     "folder": str(folder),
+    "folder_mode": oct(stat.S_IMODE(folder.stat().st_mode)),
+    "mine": path.stat().st_uid == os.getuid() and folder.stat().st_uid == os.getuid(),
+    "handoff": sorted(p.name for p in handoff.iterdir()) if handoff.exists() else None,
 }))
 print("read", len(value), "bytes")
 """
+DEFAULT_ACCESS = {"network": "none", "secrets": ["api"], "secret_delivery": "script-user"}
+SHARED = SECRETS | {"workload": SECRETS["workload"] | {"secret_delivery": "any-sandbox-user"}}
 
 
 @pytest.fixture
@@ -90,6 +97,8 @@ def sha(text: str) -> str:
 
 def config_text(raw: dict[str, Any]) -> str:
     lines = [f"{key} = {json.dumps(value)}" for key, value in raw.items() if key != "workload"]
+    if "secret_delivery" in raw["workload"]:
+        lines += ["[workload]", f'secret_delivery = "{raw["workload"]["secret_delivery"]}"']
     lines.append("[workload.secrets]")
     lines += [f"{key} = {json.dumps(value)}" for key, value in raw["workload"]["secrets"].items()]
     return "\n".join(lines) + "\n"
@@ -190,7 +199,11 @@ def test_room_is_kept_for_the_values(keeper: Bench) -> None:
 
 def test_plan_names_the_secrets_and_what_is_not_capped(keeper: Bench) -> None:
     plan = keeper.lifecycle().plan(keeper.request(secrets=["api"]))
-    assert plan["access"] == {"network": "none", "secrets": ["api"]}
+    assert plan["access"] == {
+        "network": "none",
+        "secrets": ["api"],
+        "secret_delivery": "script-user",
+    }
     assert "workload_secrets" in plan["warnings"]
     assert plan["estimate"]["not_bounded"][-1].startswith("Secret Manager")
     assert keeper.cloud.writes == 0
@@ -240,12 +253,100 @@ def test_a_secret_the_configuration_does_not_list_is_never_sent() -> None:
         (("API", "api-token", "3"),),
         (("api", "api token", "3"),),
         (("api", "api-token", "latest"),),
+        (("api", "api-token", "\u0663"),),  # a digit, but not one of 0-9
+        (("api", "api-token", "0"),),
     ],
 )
 def test_an_odd_secret_mount_is_never_sent(secrets: Any) -> None:
     spec = replace(SPEC, secrets=secrets)
     with pytest.raises(ProviderError):
         check_job(build_job(spec), spec)
+
+
+def runner_arguments_of(spec: Any) -> list[str]:
+    body = json.loads(run_v2.Job.to_json(build_job(spec)))
+    args: list[str] = body["template"]["template"]["containers"][0]["args"]
+    return args
+
+
+def test_the_default_delivery_adds_nothing_to_the_job() -> None:
+    spec = replace(SPEC, secrets=(("api", "api-token", "3"),))
+    assert "--secret-delivery" not in runner_arguments_of(spec)
+    assert runner_arguments_of(SPEC) == runner_arguments_of(
+        replace(SPEC, secret_delivery="script-user")
+    )
+
+
+def test_the_shared_delivery_is_named_on_the_job() -> None:
+    spec = replace(SPEC, secrets=(("api", "api-token", "3"),), secret_delivery="any-sandbox-user")
+    job = build_job(spec)
+    check_job(job, spec)
+    assert runner_arguments_of(spec)[-2:] == ["--secret-delivery", "any-sandbox-user"]
+    with pytest.raises(ProviderError):  # the job and the specification disagree
+        check_job(job, replace(spec, secret_delivery="script-user"))
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        replace(SPEC, secret_delivery="any-sandbox-user"),  # nothing to deliver
+        replace(SPEC, secrets=(("api", "api-token", "3"),), secret_delivery="everyone"),
+    ],
+)
+def test_an_odd_delivery_is_never_sent(spec: Any) -> None:
+    with pytest.raises(ProviderError):
+        check_job(build_job(spec), spec)
+
+
+def test_the_provider_sends_only_the_configured_delivery() -> None:
+    jobs = MagicMock()
+    listed = provider(jobs=jobs)
+    listed.config = parse_config(SECRETS)
+    shared = replace(SPEC, secrets=(("api", "api-token", "3"),), secret_delivery="any-sandbox-user")
+    with pytest.raises(ProviderError) as caught:
+        listed.create_job(shared)
+    assert caught.value.code == "unsafe_job"
+    assert jobs.mock_calls == []
+
+
+@pytest.mark.parametrize("value", ["everyone", "", 3, "SCRIPT-USER"])
+def test_an_unknown_delivery_is_refused(value: Any) -> None:
+    raw = SECRETS | {"workload": SECRETS["workload"] | {"secret_delivery": value}}
+    with pytest.raises(InvalidInput):
+        parse_config(raw)
+
+
+def test_the_delivery_changes_the_hash_only_when_it_is_not_the_default(keeper: Bench) -> None:
+    def hashed(*secrets: str) -> str:
+        return keeper.request(secrets=list(secrets)).spec_hash(keeper.config)
+
+    default, without = hashed("api"), hashed()
+    keeper.config = parse_config(SHARED)
+    assert hashed("api") != default
+    assert hashed() == without, "no secrets, nothing delivered"
+
+
+def test_the_shared_delivery_is_warned_and_shown(terminal: Terminal) -> None:
+    terminal.config.write_text(config_text(SHARED))
+    terminal.bench.cloud.put_secret("api-token", "3", SENTINEL.encode())
+    terminal.bench.script.write_text(READER)
+    code, output, errors = terminal.call("plan", "task.py", "--secret", "api")
+    assert code == 0
+    assert "readable by any user in the sandbox" in output
+    assert "lets EVERY user in the sandbox read the secrets" in " ".join((output + errors).split())
+    code, data = terminal.json("plan", "task.py", "--secret", "api")
+    assert data["access"]["secret_delivery"] == "any-sandbox-user"
+    assert "workload_secrets_any_sandbox_user" in data["warnings"]
+    run = ("run", "task.py", "--secret", "api", "--timeout", "20s", "--idempotency-key", "s")
+    code, data = terminal.json(*run)
+    assert code == 0, data
+    (task,) = data["workload"]["tasks"]
+    assert task["secret_delivery"]["files"]["api"]["mode"] == "0444"
+    assert SENTINEL not in json.dumps(data)
+    # Without secrets the setting is moot: nothing to deliver, nothing warned.
+    code, data = terminal.json("plan", "task.py")
+    assert "secret_delivery" not in data["access"]
+    assert "workload_secrets_any_sandbox_user" not in data["warnings"]
 
 
 # --- the runner -------------------------------------------------------------------------------
@@ -259,20 +360,109 @@ def mount(box: Box, values: dict[str, bytes]) -> None:
         (folder / "value").write_bytes(value)
 
 
-def test_the_script_reads_the_secret_as_a_read_only_file(box: Box) -> None:
+def test_by_default_only_the_script_user_can_read_the_secret(box: Box) -> None:
+    """A private folder (0700) and file (0400) of the script's own user, and no shared copy."""
     mount(box, {"api": SENTINEL.encode()})
     result = box.run(READER, secrets=["api"])
     assert result["status"] == "succeeded", result
     seen = json.loads((box.output / "task-0/files/seen.json").read_text())
     assert seen == {
         "sha256": sha(SENTINEL),
-        "mode": "0o444",
+        "mode": "0o400",
         "names": ["api"],
         "folder": seen["folder"],
+        "folder_mode": "0o700",
+        "mine": True,
+        "handoff": [],  # removed before the script started
     }
-    assert seen["folder"].endswith("/secrets")
+    assert Path(seen["folder"]).name.startswith(runner.PRIVATE_PREFIX)
+    assert Path(seen["folder"]).parent == box.root / "box-1" / "tmp"  # the sandbox's /tmp
+    staged = box.root / "box-1" / f"{runner.INPUT_VOLUME}.host"
+    assert not (staged / runner.SECRETS).exists(), "never in the shared input volume"
+    assert not (box.root / "box-1" / runner.WORK_VOLUME / runner.HANDOFF).exists()
     assert SENTINEL.encode() not in box.log
     assert files_holding(box.output, SENTINEL) == []
+
+
+def test_the_run_records_who_could_read_the_secret_never_the_value(box: Box) -> None:
+    mount(box, {"api": SENTINEL.encode()})
+    record = box.run(READER, secrets=["api"])["secret_delivery"]
+    assert record == {
+        "delivery": "script-user",
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "euid": os.geteuid(),
+        "egid": os.getegid(),
+        "folder": {"mode": "0700", "uid": os.geteuid(), "gid": record["folder"]["gid"]},
+        "files": {
+            "api": {"mode": "0400", "uid": os.geteuid(), "gid": record["files"]["api"]["gid"]}
+        },
+        "handoff_removed": True,
+        "handoff_left_after_run": 0,
+        "processes": record["processes"],
+        "process_uids": record["process_uids"],
+    }
+    assert SENTINEL not in json.dumps(record)
+
+
+def test_the_shared_mode_is_opt_in_and_recorded(box: Box) -> None:
+    """For a first live check with a made-up value: every user in the sandbox can read it."""
+    mount(box, {"api": SENTINEL.encode()})
+    box.arguments = ["--secret-delivery", "any-sandbox-user"]
+    result = box.run(READER, secrets=["api"], secret_delivery="any-sandbox-user")
+    assert result["status"] == "succeeded", result
+    seen = json.loads((box.output / "task-0/files/seen.json").read_text())
+    assert (seen["mode"], seen["folder_mode"], seen["handoff"]) == ("0o444", "0o555", None)
+    assert seen["folder"].endswith("/secrets")
+    record = result["secret_delivery"]
+    assert record["delivery"] == "any-sandbox-user"
+    assert record["files"]["api"]["mode"] == "0444"
+    assert "handoff_left_after_run" not in record
+    assert SENTINEL not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("job", "spec"),
+    [("any-sandbox-user", None), (None, "any-sandbox-user"), (None, "script-user ")],
+)
+def test_the_job_and_the_specification_must_agree_on_the_delivery(
+    box: Box, job: str | None, spec: str | None
+) -> None:
+    """The bucket's copy alone cannot open the secrets to every user, nor the job's alone."""
+    mount(box, {"api": SENTINEL.encode()})
+    box.arguments = ["--secret-delivery", job] if job else []
+    result = box.run(READER, secrets=["api"], **({"secret_delivery": spec} if spec else {}))
+    assert (result["status"], result["reason"]) == (
+        "refused",
+        "the secret delivery of the job and the specification differ",
+    )
+    assert b"read" not in box.log
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--secret-delivery"],
+        ["--secret-delivery", "everyone"],
+        ["--secret-delivery", "script-user", "--secret-delivery", "script-user"],
+        ["--network", "internet", "--network", "internet"],
+    ],
+)
+def test_odd_delivery_arguments_run_nothing(tmp_path: Path, extra: list[str]) -> None:
+    assert runner.main([str(tmp_path / "in"), str(tmp_path / "out"), *extra]) == 1
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_shared_copy_that_cannot_be_removed_stops_the_script(box: Box) -> None:
+    mount(box, {"api": SENTINEL.encode()})
+    result = box.run(READER, {"FAKE_SANDBOX_FAULT": "handoff_stuck"}, secrets=["api"])
+    assert (result["status"], result["reason"]) == (
+        "sandbox_failed",
+        "the secrets could not be moved to the script user's own folder",
+    )
+    assert b"read" not in box.log
+    assert result["secret_delivery"]["handoff_left_after_run"] == 1
+    assert SENTINEL not in json.dumps(result)
 
 
 def test_the_folder_is_named_only_when_secrets_were_given(box: Box) -> None:
@@ -344,9 +534,13 @@ def test_the_value_reaches_the_script_and_nothing_this_tool_keeps(keeper: Bench)
     )
     assert (exit_code(record), record.data["workload"]["status"]) == (0, "succeeded")
     seen = json.loads((keeper.out() / "task-0/seen.json").read_text())
-    assert (seen["sha256"], seen["mode"], seen["names"]) == (sha(SENTINEL), "0o444", ["api"])
-    assert record.data["access"] == {"network": "none", "secrets": ["api"]}
-    assert report(record)["access"]["secrets"] == ["api"]
+    assert (seen["sha256"], seen["mode"], seen["names"]) == (sha(SENTINEL), "0o400", ["api"])
+    assert record.data["access"] == DEFAULT_ACCESS
+    assert report(record)["access"] == DEFAULT_ACCESS
+    (task,) = report(record)["workload"]["tasks"]
+    assert task["secret_delivery"]["files"]["api"]["mode"] == "0400"
+    assert task["secret_delivery"]["handoff_removed"] is True
+    assert "probes" not in task, "only with the network on"
     # The ledger, the bucket, the logs, the outputs: anything but the stand-in store.
     store = keeper.cloud.root / "secret-manager"
     assert files_holding(keeper.folder, SENTINEL, skip=store) == []
@@ -384,10 +578,14 @@ def test_the_command_line_never_prints_the_value(terminal: Terminal) -> None:
         assert SENTINEL not in output + errors
     for _, output, errors in calls[5:]:
         assert "secret_not_allowed" in output + errors
-    assert "Access      network: none; secrets: api" in calls[2][1]
+    assert "Access      network: none; secrets: api (from" in calls[2][1]
     assert "can read the requested secrets" in calls[2][2]
     data = json.loads(calls[3][1])
-    assert data["access"] == {"network": "none", "secrets": ["api"]}
+    assert data["access"] == {
+        "network": "none",
+        "secrets": ["api"],
+        "secret_delivery": "script-user",
+    }
     code, output, errors = terminal.call("logs", data["run_id"])
     assert (code, SENTINEL in output + errors) == (0, False)
     assert f"read {len(SENTINEL)} bytes" in output
@@ -432,7 +630,11 @@ def test_the_simulator_gives_a_made_up_value(user: User) -> None:
         "--timeout", "1m",
     )  # fmt: skip
     assert code == 0, data
-    assert data["access"] == {"network": "none", "secrets": ["api"]}
+    assert data["access"] == {
+        "network": "none",
+        "secrets": ["api"],
+        "secret_delivery": "script-user",
+    }
     seen = json.loads(next(user.work.rglob("seen.json")).read_text())
     assert seen["sha256"] == sha("made-up value of api\n")
     assert user.left_in_the_cloud() == []
