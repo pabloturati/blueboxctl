@@ -36,6 +36,8 @@ Use the same `--config` as for the run; the tool refuses another project.
 
 **If the tool says "uncertain" (exit 20), do not submit the work again.** Follow its `Next` line. If it cannot settle the run, open Cloud Run > Jobs in the Google Cloud console for your project, look for the job whose name contains the run ID, and cancel or delete it there. Then run `blueboxctl reconcile RUN`.
 
+**If it says `start_refused`,** Google never started the run and reports that it cannot, for example because the worker may not read a secret. Fix the cause. Once the run's start window has closed (15 minutes after the request), `blueboxctl cancel RUN` deletes its job and files, checks they are gone, and closes it. It deletes nothing while the run shows any sign of a start.
+
 **If you think credentials leaked:** run `gcloud auth application-default revoke`, then review the permissions of the two service accounts. The tool creates no key files.
 
 ## Reporting a problem

@@ -22,7 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..errors import AlreadyExists, ProviderError
+from ..errors import AlreadyExists, ProviderError, StateRefused
 from ..provider import (
     EXECUTION_TOKEN,
     BucketFacts,
@@ -50,6 +50,12 @@ class FakeCloud:
     Secrets come from a folder that stands for Secret Manager: tests put values there. With
     ``made_up_secrets``, a secret that is not there gets a made-up value; the command line's
     ``--simulate`` uses that, so it never needs or reads a real one.
+
+    A secret that tests mark with ``deny_secret`` is one that the worker may not read. As seen
+    once live, the provider then never starts the execution: it stays pending, with no task,
+    a failed start in its message, and a cancellation is refused (FailedPrecondition). It
+    never ends by itself; deleting the job is the only way out. A secret that is merely not
+    there still reaches the runner, which refuses to start the script.
     """
 
     hurried = False
@@ -101,6 +107,28 @@ class FakeCloud:
         path.write_bytes(value)
         path.chmod(0o600)
 
+    def _denied(self, secret: str, version: str) -> Path:
+        return self.root / "secret-denied" / secret / version
+
+    def deny_secret(self, secret: str, version: str) -> None:
+        """The worker identity may not read this secret: no execution of it ever starts."""
+        path = self._denied(secret, version)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.touch()
+
+    def _start_refusal(self, spec: JobSpec) -> str | None:
+        """Why the provider would not start an execution of this job, if it would not."""
+        first = 4  # the job's volumes: in, out, the sandbox's two, then one per secret
+        for number, (_, secret, version) in enumerate(spec.secrets):
+            if self._denied(secret, version).exists():
+                return (
+                    f"spec.template.spec.volumes[{first + number}].secret.items[0].key: "
+                    f"Permission denied on secret {secret} version {version} for the job's "
+                    f"service account {spec.worker_identity} (simulated). The service account "
+                    "must be allowed to read the secret"
+                )
+        return None
+
     def count(self, method: str) -> int:
         log = self.root / "calls.log"
         return log.read_text().splitlines().count(method) if log.exists() else 0
@@ -135,13 +163,15 @@ class FakeCloud:
 
     def create_job(self, spec: JobSpec) -> None:
         name = f"{spec.name}-{EXECUTION_TOKEN}"
+        refused = self._start_refusal(spec)
 
         def records() -> dict[str, Any]:
             for alias, secret, version in spec.secrets:
                 if self.made_up_secrets and not self._secret(secret, version).exists():
                     self.put_secret(secret, version, f"made-up value of {alias}\n".encode())
             # The job comes last: a job without an execution could never be settled.
-            save(self._execution(name), {"state": "pending", "created": self.now()})
+            execution = {"state": "pending", "created": self.now()}
+            save(self._execution(name), execution | ({"start_refused": refused} if refused else {}))
             save(self._job(spec.name), {"name": spec.name, "labels": spec.labels})
             with (self.root / "started.log").open("a") as log:
                 log.write(spec.name + "\n")
@@ -166,7 +196,9 @@ class FakeCloud:
         def action() -> None:
             if self._job(spec.name).exists():
                 raise AlreadyExists("already_exists", "AlreadyExists")
-            if self.mode == "inline":
+            if refused:  # created, and never started: nothing plays it
+                records()
+            elif self.mode == "inline":
                 play_provider(records())
             elif self.mode == "manual":
                 records()
@@ -234,6 +266,7 @@ class FakeCloud:
             if raw["state"] in ("pending", "running"):
                 self._settle_lost(execution)
                 raw = json.loads(path.read_text())
+            refused = self._refused(raw)
             return ExecutionView(
                 execution,
                 raw["state"],
@@ -241,14 +274,26 @@ class FakeCloud:
                 raw.get("started"),
                 raw.get("completed"),
                 raw.get("retried", 0),
-                raw.get("message", ""),
+                refused or raw.get("message", ""),
                 tuple(TaskView(*item) for item in raw.get("tasks", [])),
+                start_failed=bool(refused),
             )
 
         return self._call("get_execution", action)
 
+    @staticmethod
+    def _refused(raw: dict[str, Any]) -> str:
+        """The provider's message, while an execution that failed to start stays pending."""
+        if raw["state"] == "pending" and not raw.get("started"):
+            return str(raw.get("start_refused") or "")
+        return ""
+
     def cancel_execution(self, job: str, execution: str) -> None:
         def action() -> None:
+            path = self._execution(execution)
+            if path.exists() and self._refused(json.loads(path.read_text())):
+                # As seen live: such an execution cannot be cancelled.
+                raise StateRefused("provider_rejected", "FailedPrecondition")
             (self.root / "executions" / f"{execution}.json.cancel").touch()
             if self.mode == "manual":
                 self.set_execution(job, state="cancelled", completed=self.now())

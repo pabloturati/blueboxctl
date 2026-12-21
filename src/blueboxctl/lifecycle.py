@@ -58,6 +58,8 @@ from .errors import (
     ProviderAuthError,
     ProviderError,
     RunNotFound,
+    StartRefused,
+    StateRefused,
     Uncertain,
 )
 from .estimate import MIN_BILLED_S, Estimate, Prices, check_run_limit, estimate, load_prices
@@ -72,6 +74,7 @@ from .provider import (
     execution_name,
     job_name,
     labels,
+    never_started,
     run_prefix,
 )
 
@@ -85,6 +88,11 @@ MAX_BACKOFF_S = 30.0
 MISSING_POLLS = 5
 REFUSED_CANCEL_LOOKS = 3
 WATCH_SLACK_S = 120  # beyond the provider limit, before calling the state uncertain
+# How long an execution that the provider reports as unable to start is watched, from when
+# this tool first saw it so, before the watch stops and says so. It deletes nothing.
+START_REFUSED_WAIT_S = 120
+PAUSE_NOTICE_S = 30  # a gap between the wall clock and the steady clock: the computer slept
+MAX_PROVIDER_MESSAGE = 300  # characters of the provider's own message that are kept
 MAX_LOG_BYTES = 1024 * 1024
 SPEC_FILE = "in/spec.json"
 RUNNER_PATH = Path(__file__).with_name("runner.py")
@@ -177,6 +185,28 @@ def _watch_limit(record: Record) -> float:
 
 def _iso(unix: float | None) -> str | None:
     return None if unix is None else datetime.fromtimestamp(unix, UTC).isoformat()
+
+
+def _moment(unix: float) -> str:
+    """A time for a message, to the second."""
+    return datetime.fromtimestamp(unix, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _provider_words(text: str) -> str:
+    """The provider's own message, on one line and within the usual length."""
+    return " ".join(text.split())[:MAX_PROVIDER_MESSAGE]
+
+
+def start_refused_since(record: Record) -> float | None:
+    """When this tool first saw the provider report that the run's execution cannot start.
+
+    None unless the last look still showed it so.
+    """
+    seen = (record.data.get("observed") or {}).get("start_refused_since")
+    try:
+        return datetime.fromisoformat(seen).timestamp() if isinstance(seen, str) else None
+    except ValueError:
+        return None
 
 
 # What the script may reach. A record from an older version has none of it, which was true.
@@ -299,14 +329,24 @@ class Lifecycle:
     # --- provider reads ---------------------------------------------------------------
 
     def _read(self, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        """Reads are safe to repeat. Credential errors are not worth repeating."""
+        """Reads are safe to repeat. Credential errors are not worth repeating.
+
+        Every provider call has a time limit of its own (gcp.py), so a connection that died,
+        for example while the computer slept, ends in ``ProviderAmbiguous``. This asks a few
+        more times, and says so each time, then gives up. Nothing is written in between.
+        """
         for attempt in range(self._attempts):
             try:
                 return call(*args, **kwargs)
-            except ProviderAmbiguous:
+            except ProviderAmbiguous as error:
                 if attempt == self._attempts - 1:
                     raise
-                self.clock.sleep(min(MAX_BACKOFF_S, 2.0**attempt))
+                pause = min(MAX_BACKOFF_S, 2.0**attempt)
+                self.progress(
+                    f"no clear answer from the provider ({_provider_words(error.message)}); "
+                    f"asking again in {pause:g} s (attempt {attempt + 2} of {self._attempts})"
+                )
+                self.clock.sleep(pause)
         raise AssertionError("unreachable")
 
     @contextlib.contextmanager
@@ -621,7 +661,12 @@ class Lifecycle:
             seconds += max(MIN_BILLED_S, task.completed_unix - task.started_unix)
         if len(execution.tasks) != record.data["tasks"]:
             seconds = None
-        return {
+        refused: dict[str, Any] = {}
+        if execution.start_failed and never_started(execution):
+            # Only while it is so; the first time this tool saw it is carried over.
+            before = (record.data.get("observed") or {}).get("start_refused_since")
+            refused["start_refused_since"] = before or _iso(self.clock.now())
+        return refused | {
             "provider_state": execution.state,
             "provider_message": execution.message[:300],
             "created_at": _iso(execution.created_unix),
@@ -649,13 +694,18 @@ class Lifecycle:
         }
 
     def wait(self, record: Record) -> tuple[Record, ExecutionView | None, JobView | None]:
-        """Poll until the execution ends. Gives up as uncertain, never as finished."""
+        """Poll until the execution ends. Gives up as uncertain, never as finished.
+
+        An execution that the provider reports as unable to start may never end. Once that has
+        been seen for ``START_REFUSED_WAIT_S``, this stops with ``StartRefused``.
+        """
         limit = _watch_limit(record)
         if record.data.get("cancel_requested"):
             # A late cancel still gets the time to see the execution end.
             limit = max(limit, self.clock.now() + SHUTDOWN_S + WATCH_SLACK_S)
         shown = ""
         missing = 0
+        wall, steady = self.clock.now(), self.clock.monotonic()
         while True:
             record, execution, job = self.refresh(record)
             if record.data.get("cancel_requested"):
@@ -669,14 +719,51 @@ class Lifecycle:
             if missing >= MISSING_POLLS:
                 return record, None, None
             state = execution.state if execution else "pending"
-            if state != shown:
-                self.progress(state)
-                shown = state
+            since = start_refused_since(record) if execution is not None else None
+            label = "not started; the provider reports that it cannot start" if since else state
+            if label != shown:
+                self.progress(label)
+                shown = label
+            if since is not None and self.clock.now() - since >= START_REFUSED_WAIT_S:
+                assert execution is not None
+                raise self._start_refused(record, execution)
             if self.clock.now() > limit:
                 raise Uncertain(
                     "watch_limit", f"run {record.run_id} is still {state} past its time limit"
                 )
             self.clock.sleep(POLL_S)
+            # The steady clock stands still while the computer sleeps; the wall clock does not.
+            before, wall, steady = (wall, steady), self.clock.now(), self.clock.monotonic()
+            if (paused := (wall - before[0]) - (steady - before[1])) > PAUSE_NOTICE_S:
+                self.progress(
+                    f"this computer seems to have been asleep or paused for about {paused:.0f} s; "
+                    "the cloud run was not affected; looking at it again"
+                )
+
+    def _start_refused(
+        self, record: Record, execution: ExecutionView, *, cancel_refused: bool = False
+    ) -> StartRefused:
+        """Say what the provider reported, and how the run is settled. Changes nothing."""
+        run_id = record.run_id
+        seen = (
+            "the provider refused to cancel it because of its state (FailedPrecondition)"
+            if cancel_refused
+            else "the provider reports that it failed to start"
+        )
+        why = _provider_words(execution.message)
+        text = (
+            f"run {run_id} has not started, and {seen}"
+            + (f": {why}" if why else "")
+            + ". The script has not run, and the provider may never end this execution by "
+            "itself. Nothing was deleted. "
+        )
+        until = record.data["not_after_unix"]
+        settle = f"`blueboxctl cancel {run_id}` deletes its job and files and settles it"
+        if self.clock.now() > until:
+            text += settle
+        else:
+            text += f"After {_moment(until)}, when its start window has closed, {settle}"
+        return StartRefused("start_refused", text, cancel_refused=cancel_refused)
 
     def _send_cancel(self, record: Record, execution: ExecutionView | None) -> Record:
         if execution is None or not execution.active:
@@ -698,7 +785,7 @@ class Lifecycle:
             return record
         except (ProviderAmbiguous, ProviderAuthError):
             raise
-        except ProviderError:
+        except ProviderError as error:
             # The execution may have ended a moment ago, or another command's cancellation is
             # stopping it, which that command may not have written down yet.
             for attempt in range(REFUSED_CANCEL_LOOKS):
@@ -706,10 +793,15 @@ class Lifecycle:
                     self.clock.sleep(POLL_S)
                 record, execution, _ = self.refresh(self.ledger.get(record.run_id))
                 ended = execution is not None and not execution.active
-                if ended or record.data.get("cancel_sent"):
+                # `record.done`: another command has settled it meanwhile.
+                if ended or record.done or record.data.get("cancel_sent"):
                     self._may_cancel_again = False
                     self.progress("the provider refused: the run is already stopping or ended")
                     return record
+            # Refused because of its state, while nothing of it has started: the provider will
+            # not cancel it, and has not started it. See _withdraw for how it is settled.
+            if isinstance(error, StateRefused) and execution and never_started(execution):
+                raise self._start_refused(record, execution, cancel_refused=True) from error
             raise
         self._may_cancel_again = False
         self.progress("cancellation sent")
@@ -945,12 +1037,22 @@ class Lifecycle:
         if self._read(self.provider.list_objects, prefix):
             raise ProviderAmbiguous("files_remain", "some files are still listed")
 
-    def _delete_job(self, record: Record) -> None:
+    def _delete_job(self, record: Record, *, unstarted: bool = False) -> None:
+        """Delete the run's job, only once its execution was seen to end.
+
+        With ``unstarted``, only while its execution has never started instead: see _withdraw.
+        """
         job = self._find_owned_job(record)
         if job is None:
             return
         execution = self._read(self.provider.get_execution, job.name, execution_name(record.run_id))
-        if execution is not None and execution.active:
+        if unstarted and (execution is None or not never_started(execution)):
+            raise Uncertain(
+                "start_changed",
+                f"run {record.run_id} changed while it was being settled; nothing was deleted. "
+                f"Run `blueboxctl cancel {record.run_id}` again",
+            )
+        if not unstarted and execution is not None and execution.active:
             raise Uncertain("still_active", "the execution is still active; nothing was deleted")
         self._read(self.provider.delete_job, job)
         for attempt in range(READ_ATTEMPTS):
@@ -1002,14 +1104,80 @@ class Lifecycle:
         # Stored first, so that a command that is preparing this run sees it.
         record = self.ledger.update(run_id, cancel_requested=True)
         self._may_cancel_again = True
-        if record.state == "prepared":
-            with self.ledger.run_lock(run_id):
-                record = self.ledger.get(run_id)
-                if record.state == "prepared":  # nobody is working on it
-                    self._abandon(record, "cancelled_before_submit")
-                    return self.ledger.get(run_id)
-        elif record.state in ("collected", "cleaning", "cleanup_failed"):
-            self.wait(record)  # this stops it; `finish` then only cleans up
+        try:
+            if record.state == "prepared":
+                with self.ledger.run_lock(run_id):
+                    record = self.ledger.get(run_id)
+                    if record.state == "prepared":  # nobody is working on it
+                        self._abandon(record, "cancelled_before_submit")
+                        return self.ledger.get(run_id)
+            elif record.state in ("collected", "cleaning", "cleanup_failed"):
+                self.wait(record)  # this stops it; `finish` then only cleans up
+            return self.finish(run_id)
+        except StartRefused as refused:
+            return self._withdraw(run_id, refused)
+
+    def _withdraw(self, run_id: str, refused: StartRefused) -> Record:
+        """Settle a run whose execution the provider never started, and says it cannot start.
+
+        Such an execution cannot be cancelled and may never end, so the run would keep its
+        slot for ever. Its job is deleted while the run still holds the slot, and only if all
+        of these hold just before: the provider shows no start, no end and no task of it; it
+        reported the failed start, or refused the cancellation because of the execution's
+        state; the start window has closed, so a runner that started now would refuse to start
+        the script; and no runner has left anything in the run's output folder. If the run has
+        moved on instead, it is followed as usual. Otherwise nothing is deleted.
+
+        The record says what is known: the script never ran, and no task time was seen. The
+        reservation is kept, as for any submitted run: only billing data can show the cost.
+        """
+        with self.ledger.run_lock(run_id):
+            record, execution, job = self.refresh(self.ledger.get(run_id))
+            evidence = execution is not None and (execution.start_failed or refused.cancel_refused)
+            if (
+                record.state in ("pending", "running", "cancelling")
+                and job is not None
+                and execution is not None
+                and never_started(execution)
+                and evidence
+            ):
+                if self.clock.now() <= record.data["not_after_unix"]:
+                    raise self._start_refused(
+                        record, execution, cancel_refused=refused.cancel_refused
+                    )
+                outputs = run_prefix(run_id) + "out/"
+                left = [
+                    item.name.removeprefix(outputs)
+                    for item in self._owned_files(record)
+                    if item.name.startswith(outputs)
+                    and item.name != f"{outputs}.keep"
+                    and not item.name.endswith("/")
+                ]
+                if left:
+                    raise Uncertain(
+                        "runner_started",
+                        f"run {run_id} shows no start at the provider, but its output folder "
+                        f"holds {left[0]}: a runner has started. Nothing was deleted; "
+                        f"`blueboxctl fetch {run_id}` follows it",
+                    )
+                self.progress("the provider never started this run; deleting its job")
+                self._delete_job(record, unstarted=True)
+                # The job is gone, and with it the execution: only now is the record changed.
+                record = self.ledger.update(
+                    run_id,
+                    workload={
+                        "status": "failed",
+                        "category": "start_refused",
+                        "exit_code": None,
+                        "tasks_expected": record.data["tasks"],
+                        "tasks_with_valid_result": 0,
+                        "tasks": [],
+                    },
+                    outputs={"verified": False, "files": 0, "directory": None, "problems": []},
+                    warnings=sorted({*record.data.get("warnings", []), "start_refused"}),
+                )
+                return self._clean(record)
+        # Another command has moved it on, or the provider now shows something else.
         return self.finish(run_id)
 
     def reconcile(self, run_id: str, *, discard: bool = False) -> Record:
@@ -1095,10 +1263,16 @@ class Lifecycle:
                     # Its execution may still appear, but not for ever.
                     ended = ended or self.clock.now() > _watch_limit(record)
             if not ended:
+                unstartable = execution is not None and start_refused_since(record) is not None
                 raise Uncertain(
                     "still_active",
                     f"run {run_id} was not seen to end, so nothing was deleted; "
-                    f"use `blueboxctl cancel {run_id}` first",
+                    + (
+                        "the provider reports that it cannot start it, and "
+                        f"`blueboxctl cancel {run_id}` settles such a run"
+                        if unstartable
+                        else f"use `blueboxctl cancel {run_id}` first"
+                    ),
                 )
             if "outputs" not in record.data:
                 self.ledger.update(
@@ -1302,6 +1476,8 @@ def next_command(record: Record, options: str = "") -> str | None:
         return None
     if record.state == "held":
         return f"blueboxctl reconcile {record.run_id} --discard-outputs{options}"
+    if record.state in ("pending", "running", "cancelling") and start_refused_since(record):
+        return f"blueboxctl cancel {record.run_id}{options}"
     if record.done or record.state in (
         "submitting", "submit_unknown", "prepared", "cleanup_failed", "cleaning",
     ):  # fmt: skip
@@ -1315,11 +1491,12 @@ _FINAL = ("succeeded", "failed", "cancelled")
 def compute_state(record: Record) -> str:
     """Whether cloud compute may still exist for this run, from the ledger alone.
 
-    ``not_started``: nothing was sent. ``unknown``: a create call may have reached the
-    provider. ``may_be_active``: submitted and not yet seen to end; the provider still
-    stops it at its own time limit. ``ended``: the execution was seen to end (the job or
-    files may remain until cleanup is verified). A provider's final state never changes,
-    so an old observation of one is still true.
+    ``not_started``: nothing was sent, or the provider never started the execution and its
+    job was then deleted. ``unknown``: a create call may have reached the provider.
+    ``may_be_active``: submitted and not yet seen to end; the provider still stops it at its
+    own time limit, unless it reports that it cannot start it. ``ended``: the execution was
+    seen to end (the job or files may remain until cleanup is verified). A provider's final
+    state never changes, so an old observation of one is still true.
 
     This says nothing about the workload's result or the cleanup; both are reported apart.
     """
@@ -1332,6 +1509,8 @@ def compute_state(record: Record) -> str:
     workload, warnings = data.get("workload") or {}, data.get("warnings") or []
     if workload.get("category") == "never_confirmed":
         return "unknown"
+    if workload.get("category") == "start_refused":
+        return "not_started"  # written only once its job was seen to be gone
     if "provider_status_missing" in warnings and workload.get("category") != "launch_failed":
         seen = (data.get("observed") or {}).get("provider_state")
         return "ended" if seen in _FINAL else "unknown"

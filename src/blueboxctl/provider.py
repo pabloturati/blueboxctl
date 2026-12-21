@@ -84,10 +84,24 @@ class ExecutionView:
     retried: int = 0
     message: str = ""
     tasks: tuple[TaskView, ...] = field(default=())
+    # The provider reports that the execution failed before any task started, but has not
+    # ended it: it stays "pending" and does not end by itself at its time limit.
+    start_failed: bool = False
 
     @property
     def active(self) -> bool:
         return self.state in ("pending", "running")
+
+
+def never_started(execution: ExecutionView) -> bool:
+    """Nothing of it has started or ended, as far as the provider says. It may still start."""
+    return (
+        execution.state == "pending"
+        and execution.started_unix is None
+        and execution.completed_unix is None
+        and not execution.tasks
+        and not execution.retried
+    )
 
 
 @dataclass(frozen=True)

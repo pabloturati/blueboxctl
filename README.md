@@ -40,7 +40,7 @@ The first two never contact Google or read a Google sign-in. More in [Offline mo
 5. Downloads the outputs and checks their hashes.
 6. Deletes the job and files, then confirms both are gone.
 
-If your laptop sleeps or dies, the compute still ends. Run `blueboxctl fetch RUN` later to collect the result.
+If your laptop sleeps or dies, the compute still ends. Run `blueboxctl fetch RUN` later to collect the result. While `run` waits, keep the computer awake (on a Mac, for example, `caffeinate -i blueboxctl run …`), or use `--detach` and `fetch` later: see [When things go wrong](#when-things-go-wrong).
 
 ### Splitting a job
 
@@ -329,6 +329,8 @@ api = "projects/my-bluebox-lab/secrets/api-token/versions/3"
 | Situation | What to do |
 | --- | --- |
 | Laptop slept, network dropped, or you pressed Ctrl-C | The cloud run is not affected. Run `blueboxctl fetch RUN` (or `status`) when you are back |
+| `run` stays at `pending` after the computer slept | Every call to Google has its own time limit (30 s). After a sleep, the tool says so; a connection that died meanwhile is asked again a few times, each retry is shown, and after about three minutes without an answer the command stops with exit 20 (`provider_unclear`). Nothing about the run is changed by that: `blueboxctl fetch RUN` collects it later. To avoid it, keep the computer awake while `run` waits, or use `--detach` |
+| Exit 20 with `start_refused` | Google created the job but did not start it, and reports that it cannot, for example because the worker may not read a listed secret. The provider's reason is in the message. The script has not run, and such a run may never end by itself, so it keeps its place among the active runs. Fix the cause, then settle it with `blueboxctl cancel RUN`: it deletes the job and files, confirms both are gone and closes the run as `failed` (`start_refused`, exit 10). It does that only once the run's start window (15 minutes after the request) has closed, when the runner would refuse to start the script anyway; before that, it deletes nothing and says when. It never deletes a job whose execution shows a start |
 | Exit 6, "not submitted" | The sign-in, the network or a first check failed before anything was uploaded or created. Fix that and run the same command again; the same `--idempotency-key` is safe |
 | Exit 20 with "no job was created" | No compute was started, but files may have been uploaded. The same command can be repeated |
 | A cancel had no effect | Run `blueboxctl cancel RUN` again; each command sends one more |
@@ -363,7 +365,7 @@ After a verified cleanup, the job and the run's files are gone. Log entries stay
 
 | Field | Values |
 | --- | --- |
-| `compute_state` | Whether compute may still exist. `not_started`: no job was created. `unknown`: a create call may have arrived, or nobody saw the run end. `may_be_active`: submitted, and not yet seen to end. `ended`: the provider reported the end |
+| `compute_state` | Whether compute may still exist. `not_started`: no job was created, or the provider never started the run and its job was deleted (`start_refused`). `unknown`: a create call may have arrived, or nobody saw the run end. `may_be_active`: submitted, and not yet seen to end. `ended`: the provider reported the end |
 | `workload.status` | What the script did: `succeeded`, `failed`, `timed_out`, `cancelled`, `unknown`, or null before collection |
 | `cleanup.status` | `pending`, `verified` or `failed` |
 
@@ -377,6 +379,8 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 | `observed.concurrency` | `start_spread_s`, `max_overlap` (the most tasks that ran at the same moment), `tasks_expected` and `tasks_with_times` |
 
 `outputs.verified` is true only if every task left a valid result and every file matched. A run that failed or was cancelled can have `false` there and still be fully cleaned up.
+
+While the provider reports that a run's execution cannot start, `observed.start_refused_since` says since when this tool has seen that, and `next_command` is `blueboxctl cancel RUN`. Once `cancel` has settled such a run, `workload.category` is `start_refused` (status `failed`, no exit code) and `warnings` holds `start_refused`: the script never ran, and no task time was seen. Its reservation is kept, as for any submitted run; the bill, if any, is in the billing data.
 
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 

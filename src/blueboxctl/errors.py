@@ -67,8 +67,28 @@ class Uncertain(BlueBoxError):
     exit_code = EXIT_UNCERTAIN
 
 
+class StartRefused(Uncertain):
+    """The provider has not started the run's execution, and says that it cannot.
+
+    The script has not run, and the provider does not end such an execution by itself.
+    ``cancel_refused`` is true when the evidence is a cancellation that the provider refused
+    because of the execution's state, rather than the execution's own failed condition.
+    """
+
+    def __init__(self, code: str, message: str, *, cancel_refused: bool = False) -> None:
+        super().__init__(code, message)
+        self.cancel_refused = cancel_refused
+
+
 class ProviderError(BlueBoxError):
     """The provider definitely did not do what was asked."""
+
+
+class StateRefused(ProviderError):
+    """A definite refusal because of the resource's current state (FailedPrecondition).
+
+    The code and message are those of any other refusal; only the type tells them apart.
+    """
 
 
 class ProviderAuthError(ProviderError):

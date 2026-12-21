@@ -79,6 +79,7 @@ from .lifecycle import (
     not_submitted,
     nothing_sent,
     report,
+    start_refused_since,
 )
 from .owner_setup import setup_text
 from .provider import MAX_LOG_LINES, Provider, execution_name, job_name
@@ -377,6 +378,11 @@ _COMPUTE = {
 }
 _COMPUTE_NO_JOB = "not started; no job was created, but files may have been uploaded"
 _COMPUTE_NO_EVIDENCE = "UNKNOWN: the provider never confirmed that it ended"
+_COMPUTE_WITHDRAWN = "never started: the provider did not start it, and its job was deleted"
+_COMPUTE_CANNOT_START = (
+    "may still be active: the provider has not started it and reports that it cannot; "
+    "it may never end by itself"
+)
 _WARNINGS = {
     "concurrency_unknown": "the provider's times are incomplete, so it is not known how many "
     "tasks ran at the same time",
@@ -390,6 +396,9 @@ _WARNINGS = {
     "secrets; they reach no file, log or record of this tool unless the script puts them there",
     "workload_secrets_any_sandbox_user": "the configuration's secret_delivery lets EVERY user "
     "in the sandbox read the secrets, not only the script's; use it only with made-up values",
+    "start_refused": "the provider never started this run, so the script never ran and no "
+    "task time was seen: as far as this tool can tell, no compute was billed. Only billing "
+    "data shows the real cost",
 }
 _EXAMPLE_CONFIG = "example_configuration"
 _WARNINGS[_EXAMPLE_CONFIG] = (
@@ -424,6 +433,9 @@ _HINTS = {
     "identity has the roles from `blueboxctl setup --print`",
     "provider_unclear": "the network or the provider did not answer. If this computer slept "
     "or went offline, the cloud run is not affected; repeat the command when it is back",
+    "start_refused": "fix what the provider names, such as a missing permission, and start a "
+    "new run. This one keeps its place among the active runs until it is settled",
+    "start_changed": "the next command follows the run as the provider now shows it",
     "ledger_missing": "the expected ledger is not there. Restore it from its backup, or find "
     "out where it went, before any run: a new ledger would forget the runs and reservations "
     "it holds. Only a new environment starts with `blueboxctl init --new-ledger`",
@@ -521,6 +533,11 @@ def _next_steps(record: Record, options: str) -> list[tuple[str, str]]:
     if record.done:
         again = (f"blueboxctl reconcile {run}", "delete the uploaded files that are left")
         return [again] if cleanup_failed(record) else []
+    if state in ("pending", "running", "cancelling") and start_refused_since(record):
+        return [
+            (f"blueboxctl cancel {run}", "delete its job and files and settle it"),
+            (f"blueboxctl status {run}", "check once without waiting"),
+        ]
     if state in ("pending", "running", "cancelling") and compute_state(record) == "ended":
         return [(f"blueboxctl fetch {run}", "collect the outputs and clean up")]
     if state in ("pending", "running"):
@@ -564,6 +581,10 @@ def _cpu_models(tasks: list[dict[str, Any]]) -> str | None:
 
 def _compute_line(record: Record) -> str:
     state = compute_state(record)
+    if (record.data.get("workload") or {}).get("category") == "start_refused":
+        return _COMPUTE_WITHDRAWN
+    if state == "may_be_active" and start_refused_since(record):
+        return _COMPUTE_CANNOT_START
     if state == "ended" and record.state in ("pending", "running", "cancelling"):
         return _COMPUTE_UNCOLLECTED
     if state == "not_started" and not nothing_sent(record):

@@ -47,6 +47,7 @@ from .errors import (
     ProviderAmbiguous,
     ProviderAuthError,
     ProviderError,
+    StateRefused,
 )
 from .provider import (
     EXECUTION_TOKEN,
@@ -109,6 +110,10 @@ def translated() -> Iterator[None]:
         ) from error
     except (api.ServerError, api.RetryError, api.TooManyRequests, api.Cancelled) as error:
         raise ProviderAmbiguous("provider_unclear", type(error).__name__) from error
+    except api.FailedPrecondition as error:
+        # A refusal because of the resource's state, such as a cancellation of an execution
+        # that cannot be cancelled. Told apart by its type only; the message is the same.
+        raise StateRefused("provider_rejected", type(error).__name__) from error
     except api.GoogleAPICallError as error:
         # A definite refusal. Only the type: messages can hold identifiers.
         raise ProviderError("provider_rejected", type(error).__name__) from error
@@ -347,6 +352,31 @@ def execution_state(execution: run_v2.Execution) -> str:
     return "failed"
 
 
+def start_failed(execution: run_v2.Execution) -> bool:
+    """The provider failed the execution before any task started, and has not ended it.
+
+    Seen once live: a secret that the worker could not read left the execution with no start
+    and no completion time, every task count unset, and its "Completed" condition false, with
+    the reason in its message, for more than 20 minutes. That this API shows that condition as
+    CONDITION_FAILED is UNVERIFIED (P9). If it does not, this is never true, and the run is
+    still recognised when the provider refuses to cancel it (P10).
+    """
+    counts = (
+        execution.running_count,
+        execution.succeeded_count,
+        execution.failed_count,
+        execution.cancelled_count,
+        execution.retried_count,
+    )
+    if execution.start_time or execution.completion_time or any(counts):
+        return False
+    return any(
+        condition.type_ == "Completed"
+        and condition.state == run_v2.Condition.State.CONDITION_FAILED
+        for condition in execution.conditions
+    )
+
+
 def view_execution(execution: run_v2.Execution, tasks: list[run_v2.Task]) -> ExecutionView:
     messages = [condition.message for condition in execution.conditions if condition.message]
     return ExecutionView(
@@ -367,6 +397,7 @@ def view_execution(execution: run_v2.Execution, tasks: list[run_v2.Task]) -> Exe
             )
             for task in sorted(tasks, key=lambda item: item.index)
         ),
+        start_failed=start_failed(execution),
     )
 
 
