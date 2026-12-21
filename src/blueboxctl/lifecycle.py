@@ -831,6 +831,9 @@ class Lifecycle:
         if record.state in ("submitting", "submit_unknown"):
             with self.ledger.run_lock(run_id):
                 record = self._settle_submission(self.ledger.get(run_id))
+        if outlived(record):
+            with self.ledger.run_lock(run_id):
+                record = self._reopen(self.ledger.get(run_id))
         # A run recorded as never started had its job seen gone first (_withdraw): there is
         # nothing to watch or collect, only its files to clean up, as an interrupted
         # settlement would have done.
@@ -840,7 +843,11 @@ class Lifecycle:
             record, execution, job = self.wait(record)
             with self.ledger.run_lock(run_id):
                 record = self.ledger.get(run_id)
-                if record.state not in ("collected", "cleaning", "cleanup_failed", "closed"):
+                # Another command may have recorded it as never started meanwhile, and then
+                # been stopped before its cleanup: that record stands, and is cleaned up below.
+                if record.state not in (
+                    "collected", "cleaning", "cleanup_failed", "closed",
+                ) and not withdrawn(record):  # fmt: skip
                     record = self._collect(record, execution, job)
         if record.state == "held":
             return record
@@ -1053,6 +1060,14 @@ class Lifecycle:
         With ``unstarted``, only while its execution has never started instead: see _withdraw.
         """
         job = self._find_owned_job(record)
+        if job is None and unstarted:
+            # The settlement saw the job a moment ago, under the run's lock. One "not found"
+            # proves nothing, and the run must not be recorded as settled while it may exist.
+            raise Uncertain(
+                "job_not_seen",
+                f"run {record.run_id}: its job was not found just before the deletion; nothing "
+                f"was deleted or recorded. Run `blueboxctl cancel {record.run_id}` again",
+            )
         if job is None:
             return
         execution = self._read(self.provider.get_execution, job.name, execution_name(record.run_id))
@@ -1142,7 +1157,7 @@ class Lifecycle:
         reservation is kept, as for any submitted run: only billing data can show the cost.
         """
         with self.ledger.run_lock(run_id):
-            record, execution, job = self.refresh(self.ledger.get(run_id))
+            record, execution, job = self.refresh(self._reopen(self.ledger.get(run_id)))
             evidence = execution is not None and (execution.start_failed or refused.cancel_refused)
             if (
                 record.state in ("pending", "running", "cancelling")
@@ -1189,6 +1204,24 @@ class Lifecycle:
                 return self._clean(record)
         # Another command has moved it on, or the provider now shows something else.
         return self.finish(run_id)
+
+    def _reopen(self, record: Record) -> Record:
+        """Undo a never-started record that its job outlived. Needs the run's lock.
+
+        An earlier development version could record a run as never started after a single
+        "not found" for its job, while the job still existed; its cleanup then found the
+        execution still there, and the run stopped holding its slot. Such a run takes its slot
+        back and is followed again as a submitted run: `cancel` settles it on fresh evidence,
+        as for any run that the provider never started, and a job that is really gone is
+        handled as any lost job. The reservation never changed. Nothing is deleted here.
+        """
+        if not outlived(record):
+            return record
+        self.progress("this run was recorded as never started, but its job was still there")
+        stale = ("workload", "outputs", "cleanup")
+        data = {key: value for key, value in record.data.items() if key not in stale}
+        data["warnings"] = [item for item in data.get("warnings", []) if item != "start_refused"]
+        return self.ledger.reopen(record, data)
 
     def reconcile(self, run_id: str, *, discard: bool = False) -> Record:
         """Settle one named run that this ledger knows."""
@@ -1433,6 +1466,15 @@ def withdrawn(record: Record) -> bool:
     return bool((record.data.get("workload") or {}).get("category") == "start_refused")
 
 
+def outlived(record: Record) -> bool:
+    """Recorded as never started, yet its cleanup then found the execution still there."""
+    return (
+        withdrawn(record)
+        and record.state in ("cleaning", "cleanup_failed")
+        and record.data.get("cleanup", {}).get("reason") == "still_active"
+    )
+
+
 def cleanup_failed(record: Record) -> bool:
     return bool(record.data.get("cleanup", {}).get("status") == "failed")
 
@@ -1492,6 +1534,8 @@ def next_command(record: Record, options: str = "") -> str | None:
     if record.state == "held":
         return f"blueboxctl reconcile {record.run_id} --discard-outputs{options}"
     if record.state in ("pending", "running", "cancelling") and start_refused_since(record):
+        return f"blueboxctl cancel {record.run_id}{options}"
+    if outlived(record):
         return f"blueboxctl cancel {record.run_id}{options}"
     if record.done or record.state in (
         "submitting", "submit_unknown", "prepared", "cleanup_failed", "cleaning",

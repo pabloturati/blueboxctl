@@ -830,6 +830,19 @@ class Ledger:
                 )
         return self.get(seen.run_id)
 
+    def reopen(self, seen: Record, data: dict[str, Any]) -> Record:
+        """Put a run that is being cleaned up back to ``pending``, so that it holds a slot again.
+
+        Only if nobody changed it since ``seen``. The reservation is not touched.
+        """
+        with self._write() as db:
+            if self.get(seen.run_id) == seen and seen.state in ("cleaning", "cleanup_failed"):
+                db.execute(
+                    "UPDATE runs SET state = 'pending', data = ? WHERE run_id = ?",
+                    (json.dumps(data), seen.run_id),
+                )
+        return self.get(seen.run_id)
+
     def void(self, run_id: str, reason: str) -> Record:
         """Release a reservation. Only for runs that certainly never reached the provider."""
         with self._write() as db:

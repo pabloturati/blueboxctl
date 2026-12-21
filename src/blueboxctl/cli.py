@@ -436,6 +436,8 @@ _HINTS = {
     "start_refused": "fix what the provider names, such as a missing permission, and start a "
     "new run. This one keeps its place among the active runs until it is settled",
     "start_changed": "the next command follows the run as the provider now shows it",
+    "job_not_seen": "one lookup did not find the job, which proves nothing; the run keeps "
+    "its place among the active runs. Run the same `blueboxctl cancel RUN` again",
     "ledger_missing": "the expected ledger is not there. Restore it from its backup, or find "
     "out where it went, before any run: a new ledger would forget the runs and reservations "
     "it holds. Only a new environment starts with `blueboxctl init --new-ledger`",
