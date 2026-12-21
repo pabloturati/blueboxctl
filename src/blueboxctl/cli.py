@@ -31,6 +31,8 @@ from .config import (
     build_request,
     load_config,
     policy_version,
+    settings_parts,
+    settings_version,
 )
 from .errors import (
     EXIT_CLEANUP,
@@ -51,7 +53,16 @@ from .errors import (
     Uncertain,
 )
 from .estimate import packaged_table
-from .ledger import LEDGER_FILE, Ledger, Record, missing_ledger, read_only, utc_day
+from .ledger import (
+    LEDGER_FILE,
+    Ledger,
+    Pin,
+    Record,
+    create_ledger,
+    missing_ledger,
+    read_only,
+    utc_day,
+)
 from .lifecycle import (
     Clock,
     Lifecycle,
@@ -261,20 +272,36 @@ def build_parser() -> Parser:
     setup.add_argument("--print", action="store_true", required=True)
     init = add(
         "init",
-        "Create the local ledger on purpose, once per state folder. Strict state "
-        "(strict_state = true, or BLUEBOX_STRICT_STATE=1) never creates one by itself.",
+        "Set up the local ledger on purpose. Strict state (strict_state = true, or "
+        "BLUEBOX_STRICT_STATE=1) never creates one by itself. Without --new-ledger, this "
+        "only looks at the existing ledger, and pins it if asked.",
     )
-    _simulate_option(init, "create the simulated ledger instead")
+    _simulate_option(init, "use the simulated ledger instead")
+    init.add_argument(
+        "--new-ledger",
+        action="store_true",
+        help="create a NEW, empty ledger, for a new environment: its history and "
+        "reservations start from zero. Refused if anything of a ledger is already in the "
+        "state folder, even an empty or broken file, or if the configuration names a "
+        "ledger_id. Never the way to replace a missing ledger: restore that one instead",
+    )
     init.add_argument(
         "--pin-policy",
         action="store_true",
-        help="pin the ledger to the configuration's current [policy]: from then on, no run "
-        "is reserved under another policy, by this version or an older one",
+        help="pin the ledger to the configuration's current owner settings: [policy], "
+        "[workload], and the project, region, bucket, identities and image. From then on, "
+        "no run is reserved under other settings, by this version or an older one",
     )
     init.add_argument(
         "--accept-policy-change",
         action="store_true",
-        help="with --pin-policy: replace a pin to another policy, on purpose",
+        help="with --pin-policy: replace a pin to other settings, on purpose. Each pin is "
+        "kept in an append-only record in the ledger",
+    )
+    init.add_argument(
+        "--reason",
+        metavar="TEXT",
+        help="with --pin-policy: a short note kept with the pin in that record",
     )
     budget = add(
         "budget",
@@ -361,13 +388,29 @@ _HINTS = {
     "identity has the roles from `blueboxctl setup --print`",
     "provider_unclear": "the network or the provider did not answer. If this computer slept "
     "or went offline, the cloud run is not affected; repeat the command when it is back",
-    "ledger_missing": "if this is the right state folder, create its ledger on purpose with "
-    "`blueboxctl init`; otherwise set BLUEBOX_STATE to the folder that holds it",
-    "state_path_relative": "set BLUEBOX_STATE to an absolute path, so every command uses the "
-    "same ledger wherever it starts",
-    "policy_changed": "undo the change to the configuration's [policy], or pin the new one on "
+    "ledger_missing": "the expected ledger is not there. Restore it from its backup, or find "
+    "out where it went, before any run: a new ledger would forget the runs and reservations "
+    "it holds. Only a new environment starts with `blueboxctl init --new-ledger`",
+    "ledger_corrupt": "keep the file for investigation and restore the ledger from its "
+    "backup; a new ledger is never made over it",
+    "ledger_unreadable": "check the file's permissions, or wait for the process that holds it",
+    "ledger_is_link": "point the state folder at the real ledger, not at a link",
+    "ledger_exists": "look at what is there first. A new environment needs a new, empty state "
+    "folder; an existing ledger needs no init",
+    "ledger_mismatch": "two environments never share a ledger: use the configuration that "
+    "belongs to this ledger, or the state folder that holds this configuration's ledger",
+    "ledger_id_named": "restore the ledger the configuration names. Only to start a new "
+    "environment on purpose: remove ledger_id from the configuration first",
+    "state_path_relative": "use an absolute path, so every command uses the same ledger "
+    "wherever it starts",
+    "state_path_unset": "name the state folder: state_path in the configuration (best), or "
+    "BLUEBOX_STATE; strict state never uses the per-user default",
+    "state_path_mismatch": "unset BLUEBOX_STATE, or set it to the configuration's state_path",
+    "state_path_link": "use the folder's real path, not a link",
+    "policy_changed": "undo the change to the configuration, or pin the new settings on "
     "purpose: `blueboxctl init --pin-policy --accept-policy-change`",
 }
+_HINTS["workload_changed"] = _HINTS["settings_changed"] = _HINTS["policy_changed"]
 
 
 def _simulated(options: argparse.Namespace) -> bool:
@@ -666,13 +709,43 @@ class App:
         self.check_mode()
         self.config = self.choose_config()
         self.config_option = _config_option(options)
-        self.state = _home("BLUEBOX_STATE", ".local/state/blueboxctl")
+        self._state: Path | None = None
         if self.simulated:
-            # A ledger, a budget and a "cloud" of its own. The real factory is dropped here.
-            self.state = (self.state / "simulated").resolve()
-            factory = self.simulator
+            factory = self.simulator  # the real factory is dropped here
         self.factory = factory
         self.clock = clock
+
+    @property
+    def state(self) -> Path:
+        """The state folder, found when a command first needs it."""
+        if self._state is None:
+            self._state = self.choose_state()
+        return self._state
+
+    def choose_state(self) -> Path:
+        variable = os.environ.get("BLUEBOX_STATE")
+        if self.simulated:
+            # A ledger, a budget and a "cloud" of its own.
+            return (_home("BLUEBOX_STATE", ".local/state/blueboxctl") / "simulated").resolve()
+        if not self.strict:
+            return _home("BLUEBOX_STATE", ".local/state/blueboxctl")
+        named = self.config.state_path
+        if named is not None and variable and os.path.normpath(variable) != named:
+            raise InvalidInput(
+                "state_path_mismatch",
+                f"BLUEBOX_STATE is {variable}, but the configuration's state_path is {named}",
+            )
+        if named is None and not variable:
+            raise InvalidInput(
+                "state_path_unset",
+                "strict state needs the state folder named, and neither state_path nor "
+                "BLUEBOX_STATE is set",
+            )
+        folder = Path(named or str(variable))
+        self.check_state_path(folder)
+        if folder.is_symlink():
+            raise InvalidInput("state_path_link", f"the state folder {folder} is a link")
+        return folder
 
     def simulator(self, config: Config) -> Provider:
         return simulator.connect(self.state / "cloud")
@@ -728,20 +801,43 @@ class App:
         wanted = self.config.strict_state or _strict_from_environment()
         return wanted and not self.simulated
 
-    def check_state_path(self, always: bool = False) -> None:
-        if (always or self.strict) and not self.state.is_absolute():
+    @staticmethod
+    def check_state_path(folder: Path) -> None:
+        if not folder.is_absolute():
             raise InvalidInput(
                 "state_path_relative",
-                f"the state folder {self.state} is a relative path, so its ledger would "
+                f"the state folder {folder} is a relative path, so its ledger would "
                 "depend on the folder this command starts in",
+            )
+
+    def check_binding(self, path: Path, install_id: str, bound: bool) -> None:
+        """A configuration that names its ledger gets that one; a bound ledger, its own."""
+        wanted = self.config.ledger_id
+        if wanted is not None and install_id != wanted:
+            raise InvalidInput(
+                "ledger_mismatch",
+                f"the ledger {path} is install {install_id}, but the configuration names "
+                f"ledger_id {wanted}",
+            )
+        if bound and wanted != install_id:
+            raise InvalidInput(
+                "ledger_mismatch",
+                f"the ledger {path} belongs to the configuration that names ledger_id = "
+                f'"{install_id}", and this configuration names none',
             )
 
     def open_ledger(self) -> Ledger:
         if self.strict:
-            self.check_state_path()
-            return Ledger(self.state, self.mode, create=False)
-        self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return Ledger(self.state, self.mode)
+            ledger = Ledger(self.state, self.mode, create=False)
+        else:
+            self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ledger = Ledger(self.state, self.mode)
+        try:
+            self.check_binding(ledger.path, ledger.install_id, ledger.bound)
+        except BlueBoxError:
+            ledger.db.close()
+            raise
+        return ledger
 
     def lifecycle(self, provider: bool = True) -> Lifecycle:
         ledger = self.open_ledger()  # before any client: strict state refuses here
@@ -980,41 +1076,88 @@ class App:
         return EXIT_OK
 
     def init(self) -> int:
-        """The one command that creates a ledger on purpose. Safe to repeat."""
+        """The one command that creates a ledger, and only with --new-ledger. Also pins."""
         options = self.options
         if options.accept_policy_change and not options.pin_policy:
             raise InvalidInput("usage", "--accept-policy-change only goes with --pin-policy")
-        self.check_state_path(always=True)
-        existed = read_only(self.state, self.mode, self.clock.now()) is not None
-        self.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        ledger = Ledger(self.state, self.mode)
-        changed = options.pin_policy and ledger.pin_policy(
-            policy_version(self.config.policy), change=options.accept_policy_change
+        if options.reason is not None and not options.pin_policy:
+            raise InvalidInput("usage", "--reason only goes with --pin-policy")
+        reason = options.reason
+        if reason is not None and not (0 < len(reason) <= 200 and reason.isprintable()):
+            raise InvalidInput("usage", "--reason is up to 200 printable characters")
+        folder = self.state
+        self.check_state_path(folder)
+        if options.new_ledger:
+            if self.config.ledger_id is not None:
+                raise InvalidInput(
+                    "ledger_id_named",
+                    f"the configuration names ledger_id {self.config.ledger_id}: it expects "
+                    "that ledger, and a new one would never be it",
+                )
+            ledger = create_ledger(
+                folder,
+                self.mode,
+                bound=self.config.strict_state and not self.simulated,
+                tool_version=__version__,
+                now=self.clock.now(),
+            )
+        else:
+            try:
+                ledger = Ledger(folder, self.mode, create=False)
+            except InvalidInput as error:
+                if error.code == "ledger_missing":
+                    error.message += (
+                        "; `blueboxctl init --new-ledger` makes one, for a new environment only"
+                    )
+                raise
+            self.check_binding(ledger.path, ledger.install_id, ledger.bound)
+        changed = options.pin_policy and ledger.pin_settings(
+            settings_version(self.config),
+            settings_parts(self.config),
+            change=options.accept_policy_change,
+            now=self.clock.now(),
+            tool_version=__version__,
+            reason=reason,
         )
-        path = str(ledger.path)
+        summary = read_only(folder, self.mode, self.clock.now())
+        assert summary is not None  # it was just opened
         data = {
             "schema_version": 1,
             "mode": self.mode,
-            "ledger": path,
-            "created": not existed,
+            "ledger": str(ledger.path),
+            "created": bool(options.new_ledger),
             "install_id": ledger.install_id,
-            "pinned_policy": ledger.pinned_policy,
+            "bound": ledger.bound,
             "pin_changed": changed,
-        }
-        verb = "Already set up" if existed else "Created"
-        text = f"{verb}: {path} (install {ledger.install_id})"
-        if ledger.pinned_policy:
-            text += f"\nPinned to policy {ledger.pinned_policy}" + (" (new)" if changed else "")
-        self.show(data, text)
+        } | _pin_fields(summary.pins, summary.pin)
+        verb = "Created a NEW, empty ledger" if options.new_ledger else "Ledger"
+        lines = [f"{verb}: {ledger.path} (install {ledger.install_id})"]
+        if options.new_ledger:
+            lines.append("            its history and reservations start from zero")
+        if ledger.bound and options.new_ledger:
+            lines.append(
+                "Bound       only a configuration with this line can use it: "
+                f'ledger_id = "{ledger.install_id}"'
+            )
+        if summary.pin is not None:
+            lines.append(
+                f"Pinned      settings {summary.pin.version[:12]}"
+                + (" (new)" if changed else "")
+                + f"; {summary.pins} pin{'s' if summary.pins != 1 else ''} recorded"
+            )
+        self.show(data, "\n".join(lines))
+        ledger.db.close()
         return EXIT_OK
 
     def budget(self) -> int:
         """Read-only: no client, no lock, no write, and no ledger is created."""
-        self.check_state_path()
+        folder = self.state
         now = self.clock.now()
-        found = read_only(self.state, self.mode, now)
+        found = read_only(folder, self.mode, now)
         if found is None and self.strict:
-            raise missing_ledger(self.state / LEDGER_FILE)
+            raise missing_ledger(folder / LEDGER_FILE)
+        if found is not None:
+            self.check_binding(folder / LEDGER_FILE, found.install_id, found.bound)
         policy = self.config.policy
         reserved = found.reserved_today if found else Decimal(0)
         left = max(Decimal(0), policy.max_estimated_cost_per_day_usd - reserved)
@@ -1023,11 +1166,14 @@ class App:
         until = as_of + timedelta(days=policy.price_max_age_days)
         usable = -1 <= (today - as_of).days <= policy.price_max_age_days
         active = found.active_runs if found else 0
-        path = str(self.state / LEDGER_FILE)
+        path = str(folder / LEDGER_FILE)
         limits = {
             name: str(value) if isinstance(value, Decimal) else value
             for name, value in vars(policy).items()
         }
+        current = settings_version(self.config)
+        pin = found.pin if found else None
+        created = found.created_unix if found else None
         data = {
             "schema_version": 1,
             "mode": self.mode,
@@ -1036,14 +1182,19 @@ class App:
                 "exists": found is not None,
                 "install_id": found.install_id if found else None,
                 "strict": self.strict,
-                "pinned_policy": found.pinned_policy if found else None,
-            },
+                "bound": bool(found and found.bound),
+                "created": None if created is None else _utc(created),
+                "created_by": found.created_by if found else None,
+            }
+            | _pin_fields(found.pins if found else 0, pin),
             "today_utc": utc_day(now),
             "reserved_today_usd": str(reserved),
             "remaining_today_usd": str(left),
             "active_runs": active,
             "limits": limits,
             "policy_version": policy_version(policy),
+            "settings_version": current,
+            "settings_match_pin": None if pin is None else pin.version == current,
             "prices": {
                 "as_of": as_of.isoformat(),
                 "max_age_days": policy.price_max_age_days,
@@ -1052,19 +1203,40 @@ class App:
             },
         }
         place = f"{path} (install {found.install_id})" if found else f"{path} (not created yet)"
+        pinned = []
+        if pin is not None:
+            state = "match" if pin.version == current else "DIFFER: runs are refused"
+            pinned = [f"Pinned      settings {pin.version[:12]}; this configuration's {state}"]
         text = "\n".join(
             [
-                f"Ledger      {place}{'; strict' if self.strict else ''}",
+                f"Ledger      {place}{'; strict' if self.strict else ''}"
+                + ("; bound" if found and found.bound else ""),
                 f"Today       ${reserved} reserved of ${policy.max_estimated_cost_per_day_usd} "
                 f"(UTC {utc_day(now)}); ${left} left",
                 f"Active      {active} of {policy.max_active_runs} runs",
                 f"Per run     at most ${policy.max_estimated_cost_per_run_usd} estimated",
                 f"Prices      dated {as_of}, usable until {until}"
                 + ("" if usable else " (STALE: runs are refused)"),
+                *pinned,
             ]
         )
         self.show(data, text)
         return EXIT_OK
+
+
+def _pin_fields(count: int, pin: Pin | None) -> dict[str, Any]:
+    """The pin and how it got there, from the ledger's append-only record."""
+    last = None
+    if pin is not None:
+        last = {
+            "version": pin.version,
+            "parts": pin.parts,
+            "previous": pin.previous,
+            "at": _utc(pin.unix),
+            "tool_version": pin.tool_version,
+            "reason": pin.reason,
+        }
+    return {"pinned_settings": pin and pin.version, "pins": count, "last_pin": last}
 
 
 def main(

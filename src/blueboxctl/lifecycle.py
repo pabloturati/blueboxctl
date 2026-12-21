@@ -35,6 +35,8 @@ from .config import (
     Request,
     policy_version,
     run_totals,
+    settings_parts,
+    settings_version,
 )
 from .errors import (
     EXIT_CANCELLED,
@@ -225,8 +227,8 @@ class Lifecycle:
     # --- planning: no provider access -------------------------------------------------
 
     def price(self, request: Request) -> Estimate:
-        """Also the first check of a pinned policy, before any client is made."""
-        self.ledger.check_policy(policy_version(self.config.policy))
+        """Also the first check of pinned settings, before any client is made."""
+        self.ledger.check_settings(settings_version(self.config), settings_parts(self.config))
         today: date = datetime.fromtimestamp(self.clock.now(), UTC).date()
         prices: Prices = load_prices(
             self.price_table, self.config.region, today, self.config.policy.price_max_age_days
@@ -463,6 +465,10 @@ class Lifecycle:
                 "uploads": "none",
                 "estimate": result.to_json(),
                 "policy_version": policy_version(self.config.policy),
+                # Both are checked by the ledger itself for every new run, if it is pinned
+                # or bound; an older version writes neither, and is refused there.
+                "settings_version": settings_version(self.config),
+                "ledger_id": self.ledger.install_id,
                 "tool_version": __version__,
                 "access": access(request),
                 "labels": dict(request.labels),

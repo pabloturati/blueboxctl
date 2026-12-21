@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import tomllib
 from collections.abc import Sequence
@@ -157,8 +158,13 @@ class Config:
     policy: Policy = Policy()
     workload: Workload = Workload()
     # Live commands refuse a missing ledger or a relative state folder, instead of starting
-    # a new, empty budget. Also turned on by BLUEBOX_STRICT_STATE=1.
+    # a new, empty budget. Also turned on by BLUEBOX_STRICT_STATE=1, which older versions
+    # ignore; this key they refuse.
     strict_state: bool = False
+    # Only with strict_state: the one state folder (absolute) and the one ledger (its install
+    # ID) that this configuration may use. Not part of the pinned settings.
+    state_path: str | None = None
+    ledger_id: str | None = None
     simulated: bool = False  # never read from a file; see simulator/__init__.py
 
 
@@ -266,10 +272,44 @@ def _workload(raw: Any, project: str) -> Workload:
     )
 
 
+_INSTALL_ID = re.compile(r"[0-9a-f]{12}")
+
+
+def _state_binding(raw: dict[str, Any]) -> dict[str, Any]:
+    """state_path and ledger_id bind a strict configuration to its own ledger."""
+    strict = raw.get("strict_state", False)
+    if not isinstance(strict, bool):
+        raise InvalidInput("config_invalid", "strict_state must be true or false")
+    found: dict[str, Any] = {"strict_state": strict}
+    if "state_path" in raw:
+        path = raw["state_path"]
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or os.path.normpath(path) != path
+            or not path.isprintable()
+        ):
+            raise InvalidInput(
+                "config_invalid",
+                "state_path must be an absolute, plain path to a folder, such as "
+                "/srv/bluebox/state (no ~, no .., no trailing /)",
+            )
+        found["state_path"] = path
+    if "ledger_id" in raw:
+        if not isinstance(raw["ledger_id"], str) or not _INSTALL_ID.fullmatch(raw["ledger_id"]):
+            raise InvalidInput(
+                "config_invalid", "ledger_id must be a ledger's install ID: 12 of 0-9 and a-f"
+            )
+        found["ledger_id"] = raw["ledger_id"]
+    if not strict and ("state_path" in found or "ledger_id" in found):
+        raise InvalidInput("config_invalid", "state_path and ledger_id need strict_state = true")
+    return found
+
+
 def parse_config(raw: dict[str, Any]) -> Config:
     required = {"project", "region", "bucket", "worker_identity", "image"}
     known = required | {"schema_version", "submitter_identity", "policy", "workload"}
-    known |= {"strict_state"}
+    known |= {"strict_state", "state_path", "ledger_id"}
     if unknown := sorted(set(raw) - known):
         raise InvalidInput("config_unknown_key", f"unknown config key: {', '.join(unknown)}")
     if not _is_int(raw.get("schema_version")) or raw["schema_version"] != 1:
@@ -290,13 +330,11 @@ def parse_config(raw: dict[str, Any]) -> Config:
         if not isinstance(raw[key], str) or not pattern.fullmatch(raw[key]):
             hint = " (pin it by digest: name:tag@sha256:...)" if key == "image" else ""
             raise InvalidInput("config_invalid", f"{key} is not valid{hint}")
-    if not isinstance(raw.get("strict_state", False), bool):
-        raise InvalidInput("config_invalid", "strict_state must be true or false")
     return Config(
         **{key: raw[key] for key in patterns if key in raw},
         policy=_policy(raw.get("policy", {})),
         workload=_workload(raw.get("workload", {}), raw["project"]),
-        strict_state=raw.get("strict_state", False),
+        **_state_binding(raw),
     )
 
 
@@ -595,3 +633,44 @@ def build_request(
 def policy_version(policy: Policy) -> str:
     text = json.dumps(asdict(policy), sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _digest(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def owner_settings(config: Config) -> dict[str, Any]:
+    """Everything the owner sets that bounds cost or access, and so what a pin holds still.
+
+    Where the ledger is (strict_state, state_path, ledger_id) is left out: that binds the
+    configuration to the ledger, the other way round.
+    """
+    workload = config.workload
+    return {
+        "policy": asdict(config.policy),
+        "workload": {
+            "network": workload.network,
+            "secrets": [[item.name, item.reference] for item in workload.secrets],
+            "secret_delivery": workload.secret_delivery,
+        },
+        "provider": {
+            "project": config.project,
+            "region": config.region,
+            "bucket": config.bucket,
+            "image": config.image,
+            "worker_identity": config.worker_identity,
+            "submitter_identity": config.submitter_identity,
+        },
+    }
+
+
+def settings_parts(config: Config) -> dict[str, str]:
+    """One short version per part, to say which part changed. The [policy] part is the same
+    policy_version that runs and reports carry."""
+    parts = {name: _digest(value)[:12] for name, value in owner_settings(config).items()}
+    return parts | {"policy": policy_version(config.policy)}
+
+
+def settings_version(config: Config) -> str:
+    return _digest(owner_settings(config))

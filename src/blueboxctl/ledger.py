@@ -11,8 +11,10 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import secrets
 import sqlite3
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,7 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .errors import InvalidInput, PolicyRefused, RunNotFound
+from .errors import BlueBoxError, InvalidInput, PolicyRefused, RunNotFound
 
 # States in which compute might exist or still be created.
 SLOT_STATES = ("prepared", "submitting", "submit_unknown", "pending", "running", "cancelling")
@@ -63,40 +65,161 @@ def utc_day(unix: float) -> str:
 
 
 LEDGER_FILE = "ledger.db"
-# A pinned policy is checked twice: by this version before it reserves, and by SQLite itself
-# for every new run, so that a version that knows nothing of pinning fails too.
-_PIN_TRIGGER = """
-CREATE TRIGGER IF NOT EXISTS pinned_policy BEFORE INSERT ON runs
-WHEN EXISTS (SELECT 1 FROM meta WHERE name = 'pinned_policy')
-  AND json_extract(NEW.data, '$.policy_version')
-      IS NOT (SELECT value FROM meta WHERE name = 'pinned_policy')
+# Anything here means that a ledger exists, or did: ``init --new-ledger`` never builds over it.
+REMNANTS = (*(f"{LEDGER_FILE}{end}" for end in ("", "-journal", "-wal", "-shm")), "locks")
+_SQLITE = b"SQLite format 3\x00"
+LOCK_WAIT_S = 30.0  # how long to wait for another process's lock, then refuse
+INSTALL_ID = re.compile(r"[0-9a-f]{12}")
+
+# The owner's settings can be pinned. The record of pins is append-only, and its newest row is
+# the pin. It is checked twice: by this version before it reserves, and by SQLite itself for
+# every new run, so that a version that knows nothing of it (v0.2.0 included) fails too.
+_APPEND_ONLY = "BEGIN SELECT RAISE(ABORT, 'blueboxctl: the record of pins is append-only'); END"
+_PINS = (
+    """CREATE TABLE IF NOT EXISTS pins (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  version TEXT NOT NULL,
+  parts TEXT NOT NULL,
+  previous TEXT,
+  unix REAL NOT NULL,
+  tool_version TEXT NOT NULL,
+  reason TEXT
+)""",
+    f"CREATE TRIGGER IF NOT EXISTS pins_kept_update BEFORE UPDATE ON pins {_APPEND_ONLY}",
+    f"CREATE TRIGGER IF NOT EXISTS pins_kept_delete BEFORE DELETE ON pins {_APPEND_ONLY}",
+    """CREATE TRIGGER IF NOT EXISTS pinned_settings BEFORE INSERT ON runs
+WHEN EXISTS (SELECT 1 FROM pins)
+  AND json_extract(NEW.data, '$.settings_version')
+      IS NOT (SELECT version FROM pins ORDER BY seq DESC LIMIT 1)
 BEGIN
-  SELECT RAISE(ABORT, 'blueboxctl: this ledger is pinned to another policy');
-END
-"""
+  SELECT RAISE(ABORT, 'blueboxctl: this ledger is pinned to other settings');
+END""",
+)
+# A ledger set up by `init --new-ledger` for a strict configuration belongs to it. This
+# version checks the configuration's ledger_id; SQLite refuses a new run from a version that
+# does not say which ledger it means, so an older version cannot add runs to it either.
+_KEPT = "('install_id', 'mode', 'bound', 'created_unix', 'created_by')"
+_IDENTITY = "BEGIN SELECT RAISE(ABORT, 'blueboxctl: this ledger keeps its identity'); END"
+_BOUND = (
+    """CREATE TRIGGER IF NOT EXISTS bound_ledger BEFORE INSERT ON runs
+WHEN EXISTS (SELECT 1 FROM meta WHERE name = 'bound')
+  AND json_extract(NEW.data, '$.ledger_id')
+      IS NOT (SELECT value FROM meta WHERE name = 'install_id')
+BEGIN
+  SELECT RAISE(ABORT, 'blueboxctl: this ledger belongs to one configuration');
+END""",
+    f"CREATE TRIGGER IF NOT EXISTS meta_kept_update BEFORE UPDATE ON meta "
+    f"WHEN OLD.name IN {_KEPT} {_IDENTITY}",
+    f"CREATE TRIGGER IF NOT EXISTS meta_kept_delete BEFORE DELETE ON meta "
+    f"WHEN OLD.name IN {_KEPT} {_IDENTITY}",
+)
 
 
-def policy_changed(pinned: str, current: str) -> PolicyRefused:
-    return PolicyRefused(
-        "policy_changed",
-        f"this ledger is pinned to policy {pinned}, and the configuration's [policy] is now "
-        f"{current}",
+@dataclass(frozen=True)
+class Pin:
+    """One row of the append-only record of pins."""
+
+    version: str
+    parts: dict[str, str]
+    previous: str | None
+    unix: float
+    tool_version: str
+    reason: str | None
+
+
+def settings_changed(pinned: Pin, current: str, parts: dict[str, str] | None) -> PolicyRefused:
+    """Name what changed. [workload] first: it is what moves the security boundary."""
+    names = {"workload": "[workload]", "policy": "[policy]", "provider": "provider settings"}
+    changed = [
+        key for key in names if parts is not None and parts.get(key) != pinned.parts.get(key)
+    ]
+    code = {"workload": "workload_changed", "policy": "policy_changed"}.get(
+        changed[0] if changed else "", "settings_changed"
     )
+    what = " and ".join(names[key] for key in changed) or "the owner's settings"
+    return PolicyRefused(
+        code,
+        f"this ledger is pinned to settings {pinned.version[:12]}; the configuration's {what} "
+        f"changed since (now {current[:12]})",
+    )
+
+
+def _ledger_error(code: str, path: Path, text: str) -> InvalidInput:
+    return InvalidInput(code, f"the ledger {path} {text}")
 
 
 def missing_ledger(path: Path) -> InvalidInput:
-    return InvalidInput(
-        "ledger_missing",
-        f"there is no ledger at {path}, and strict state never starts a new one",
+    return _ledger_error(
+        "ledger_missing", path, "does not exist, and strict state never starts a new one"
     )
 
 
-def _initialised(db: sqlite3.Connection) -> bool:
+def _classified(error: sqlite3.DatabaseError, path: Path) -> InvalidInput:
+    """Locked or unreadable is not corrupt, and neither is missing."""
+    name = str(getattr(error, "sqlite_errorname", ""))
+    if name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+        return _ledger_error("ledger_unreadable", path, "is locked by another process")
+    if name == "SQLITE_READONLY_ROLLBACK":
+        return _ledger_error(
+            "ledger_unreadable",
+            path,
+            "holds an interrupted write that must be rolled back first; the next command that "
+            "writes to it, such as `blueboxctl list`, does that",
+        )
+    if name.startswith(("SQLITE_CANTOPEN", "SQLITE_PERM", "SQLITE_AUTH", "SQLITE_IOERR")):
+        return _ledger_error("ledger_unreadable", path, f"cannot be read ({name})")
+    if name.startswith("SQLITE_READONLY"):
+        return _ledger_error("ledger_unreadable", path, f"cannot be written ({name})")
+    return _ledger_error("ledger_corrupt", path, "is not a ledger that was set up by this tool")
+
+
+def inspect(path: Path) -> None:
+    """Refuse anything but a regular, readable SQLite file. Creates and changes nothing.
+
+    A link is refused, not followed, and so is an empty file: a first setup that was cut
+    off, or a truncated copy, is not a ledger with no runs.
+    """
     try:
-        row = db.execute("SELECT value FROM meta WHERE name = 'install_id'").fetchone()
-    except sqlite3.DatabaseError:
-        return False
-    return row is not None
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise missing_ledger(path) from None
+    except OSError as error:
+        raise _ledger_error(
+            "ledger_unreadable", path, f"cannot be looked at ({type(error).__name__})"
+        ) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise _ledger_error("ledger_is_link", path, "is a link; links are not followed")
+    if not stat.S_ISREG(info.st_mode):
+        raise _ledger_error("ledger_corrupt", path, "is not a regular file")
+    if info.st_size == 0:
+        raise _ledger_error("ledger_corrupt", path, "is empty, so it holds no ledger")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+            header = handle.read(len(_SQLITE))
+    except OSError as error:
+        raise _ledger_error(
+            "ledger_unreadable", path, f"cannot be read ({type(error).__name__})"
+        ) from None
+    if header != _SQLITE:
+        raise _ledger_error("ledger_corrupt", path, "is not a ledger")
+
+
+def _meta(db: sqlite3.Connection, name: str) -> str | None:
+    row = db.execute("SELECT value FROM meta WHERE name = ?", (name,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _pins(db: sqlite3.Connection) -> tuple[int, Pin | None]:
+    """How many pins there were, and the newest one."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pins'").fetchone():
+        (count,) = db.execute("SELECT COUNT(*) FROM pins").fetchone()
+        row = db.execute(
+            "SELECT version, parts, previous, unix, tool_version, reason "
+            "FROM pins ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return int(count), Pin(row[0], json.loads(row[1]), row[2], row[3], row[4], row[5])
+    return 0, None
 
 
 @dataclass(frozen=True)
@@ -106,24 +229,34 @@ class Summary:
     install_id: str
     reserved_today: Decimal
     active_runs: int
-    pinned_policy: str | None
+    bound: bool
+    created_unix: float | None
+    created_by: str | None
+    pins: int
+    pin: Pin | None
 
 
 def read_only(folder: Path, mode: str, now: float) -> Summary | None:
-    """None if there is no ledger. Never creates or changes a file, not even a journal."""
+    """None if there is no ledger file. Never creates or changes a file, not even a journal.
+
+    A file that is there but cannot be read consistently is an error, never "no ledger":
+    a budget must not look full because the ledger could not be read.
+    """
     path = folder / LEDGER_FILE
-    if not path.is_file():
-        return None
-    db = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=30)
     try:
-        if not _initialised(db):
+        inspect(path)
+    except InvalidInput as error:
+        if error.code == "ledger_missing":
             return None
-        found = db.execute("SELECT value FROM meta WHERE name = 'mode'").fetchone()
-        if found is not None and found[0] != mode:
-            text = f"{folder} holds the records of {found[0]} runs"
-            raise InvalidInput("wrong_state_folder", text)
-        (install_id,) = db.execute("SELECT value FROM meta WHERE name = 'install_id'").fetchone()
-        pinned = db.execute("SELECT value FROM meta WHERE name = 'pinned_policy'").fetchone()
+        raise
+    db = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    try:
+        install_id = _meta(db, "install_id")
+        if install_id is None:
+            raise _ledger_error("ledger_corrupt", path, "was never set up")
+        found = _meta(db, "mode")
+        if found is not None and found != mode:
+            raise InvalidInput("wrong_state_folder", f"{folder} holds the records of {found} runs")
         (micros,) = db.execute(
             "SELECT COALESCE(SUM(reserved_micros), 0) FROM runs WHERE day = ?", (utc_day(now),)
         ).fetchone()
@@ -132,30 +265,108 @@ def read_only(folder: Path, mode: str, now: float) -> Summary | None:
             f"SELECT COUNT(*) FROM runs WHERE state IN ({marks})",  # noqa: S608 - only "?" marks
             SLOT_STATES,
         ).fetchone()
+        created = _meta(db, "created_unix")
+        count, pin = _pins(db)
+        bound = _meta(db, "bound") == "1"
+        created_by = _meta(db, "created_by")
+    except sqlite3.DatabaseError as error:
+        raise _classified(error, path) from None
     finally:
         db.close()
     return Summary(
-        str(install_id), Decimal(micros) / 1_000_000, int(active), pinned and str(pinned[0])
+        install_id,
+        Decimal(micros) / 1_000_000,
+        int(active),
+        bound,
+        None if created is None else float(created),
+        created_by,
+        count,
+        pin,
     )
+
+
+def create_ledger(folder: Path, mode: str, *, bound: bool, tool_version: str, now: float) -> Ledger:
+    """A new, empty ledger, on purpose. Never over anything that is there already.
+
+    It is built under another name and linked into place, so a cut-off setup never leaves an
+    empty or half-made ``ledger.db`` behind.
+    """
+    if folder.is_symlink():
+        raise InvalidInput("state_path_link", f"the state folder {folder} is a link")
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if found := [name for name in REMNANTS if os.path.lexists(folder / name)]:
+        raise InvalidInput(
+            "ledger_exists",
+            f"{folder} already holds {', '.join(found)}; a new ledger is never made over an "
+            "old one, even an empty or broken one",
+        )
+    side = folder / f".{LEDGER_FILE}.new-{secrets.token_hex(4)}"
+    os.close(os.open(side, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+    try:
+        db = sqlite3.connect(side, isolation_level=None)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            rows = {
+                "install_id": secrets.token_hex(6),
+                "mode": mode,
+                "created_unix": repr(now),
+                "created_by": tool_version,
+            }
+            if bound:
+                rows["bound"] = "1"
+            db.executemany("INSERT INTO meta VALUES (?, ?)", rows.items())
+            if bound:
+                db.execute("SELECT json_extract('{}', '$.x')")  # fails here if SQLite lacks JSON
+                for statement in _BOUND:
+                    db.execute(statement)
+            db.execute("COMMIT")
+        finally:
+            db.close()
+        try:
+            os.link(side, folder / LEDGER_FILE)  # refuses, like O_EXCL, if one appeared
+        except FileExistsError:
+            raise InvalidInput(
+                "ledger_exists", f"{folder / LEDGER_FILE} appeared while the new one was made"
+            ) from None
+    finally:
+        with contextlib.suppress(OSError):
+            side.unlink()
+    return Ledger(folder, mode, create=False)
 
 
 class Ledger:
     def __init__(self, folder: Path, mode: str = "live", *, create: bool = True) -> None:
-        """``create=False`` (strict state) opens only a ledger that was set up before."""
+        """``create=False`` (strict state) opens only a ledger that was set up before.
+
+        Then a missing, empty, linked, locked, unreadable or broken file is refused with its
+        own code, and nothing is created: SQLite is asked to open the file read-write only.
+        """
         self.folder = folder
         self.path = folder / LEDGER_FILE
         if create:
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
-        else:
-            try:
-                os.close(os.open(self.path, os.O_RDWR | os.O_NOFOLLOW))
-            except OSError:
-                raise missing_ledger(self.path) from None
-        self.db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        if not create and not _initialised(self.db):
+            self.db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+            self._set_up(mode)
+            return
+        inspect(self.path)
+        uri = f"{self.path.absolute().as_uri()}?mode=rw"
+        self.db = sqlite3.connect(uri, uri=True, timeout=LOCK_WAIT_S, isolation_level=None)
+        try:
+            if _meta(self.db, "install_id") is None:
+                raise _ledger_error("ledger_corrupt", self.path, "was never set up")
+            self._set_up(mode)
+        except sqlite3.DatabaseError as error:
             self.db.close()
-            raise missing_ledger(self.path)
+            raise _classified(error, self.path) from None
+        except BlueBoxError:
+            self.db.close()
+            raise
+
+    def _set_up(self, mode: str) -> None:
         with self._write() as db:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
@@ -169,7 +380,9 @@ class Ledger:
             db.execute("INSERT OR IGNORE INTO meta VALUES ('mode', ?)", (own,))
             (found,) = db.execute("SELECT value FROM meta WHERE name = 'mode'").fetchone()
         if found != mode:
-            raise InvalidInput("wrong_state_folder", f"{folder} holds the records of {found} runs")
+            raise InvalidInput(
+                "wrong_state_folder", f"{self.folder} holds the records of {found} runs"
+            )
 
     @contextlib.contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -199,28 +412,56 @@ class Ledger:
             yield
 
     @property
-    def pinned_policy(self) -> str | None:
-        row = self.db.execute("SELECT value FROM meta WHERE name = 'pinned_policy'").fetchone()
-        return None if row is None else str(row[0])
+    def bound(self) -> bool:
+        """Whether this ledger belongs to the one configuration that names its install ID."""
+        return _meta(self.db, "bound") == "1"
 
-    def check_policy(self, current: str) -> None:
-        pinned = self.pinned_policy
-        if pinned is not None and pinned != current:
-            raise policy_changed(pinned, current)
+    @property
+    def pin(self) -> Pin | None:
+        return _pins(self.db)[1]
 
-    def pin_policy(self, version: str, *, change: bool) -> bool:
-        """Pin the ledger to one policy. Returns whether the pin changed.
+    def check_settings(self, current: str, parts: dict[str, str] | None = None) -> None:
+        pin = self.pin
+        if pin is not None and pin.version != current:
+            raise settings_changed(pin, current, parts)
+
+    def pin_settings(
+        self,
+        version: str,
+        parts: dict[str, str],
+        *,
+        change: bool,
+        now: float,
+        tool_version: str,
+        reason: str | None,
+    ) -> bool:
+        """Pin the ledger to the owner's settings. Returns whether the pin changed.
 
         A different pin is replaced only with ``change``: that is the owner's deliberate step.
+        Each pin is a new row of an append-only record, written in the same transaction.
         """
         with self._write() as db:
             db.execute("SELECT json_extract('{}', '$.x')")  # fails here if SQLite lacks JSON
-            pinned = self.pinned_policy
-            if pinned is not None and pinned != version and not change:
-                raise policy_changed(pinned, version)
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('pinned_policy', ?)", (version,))
-            db.execute(_PIN_TRIGGER)
-        return pinned != version
+            for statement in _PINS:
+                db.execute(statement)
+            pinned = _pins(db)[1]
+            if pinned is not None and pinned.version == version:
+                return False
+            if pinned is not None and not change:
+                raise settings_changed(pinned, version, parts)
+            db.execute(
+                "INSERT INTO pins (version, parts, previous, unix, tool_version, reason) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    version,
+                    json.dumps(parts, sort_keys=True),
+                    pinned and pinned.version,
+                    now,
+                    tool_version,
+                    reason,
+                ),
+            )
+        return True
 
     def reserved_today(self, now: float) -> Decimal:
         row = self.db.execute(
@@ -254,7 +495,7 @@ class Ledger:
                         "key_reused", "this idempotency key belongs to a different request"
                     )
                 return self.get(run_id), False
-            self.check_policy(str(data.get("policy_version")))
+            self.check_settings(str(data.get("settings_version")))
             marks = ",".join("?" * len(SLOT_STATES))
             active = db.execute(
                 f"SELECT COUNT(*) FROM runs WHERE state IN ({marks})",  # noqa: S608 - only "?" marks
