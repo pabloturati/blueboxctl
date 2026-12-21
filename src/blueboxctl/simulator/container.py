@@ -40,6 +40,10 @@ if __name__ == "__main__":
     runner.HOST_WORK = str(box / runner.WORK_VOLUME)
     runner.SECRETS_HOST = str(box / "secrets")  # the provider mounts them there
     runner.LAUNCHER = [sys.executable, "-I", "-m", "blueboxctl.simulator.sandbox"]
+    # The 5-second limit is for the provider's launcher. This one is a new Python process
+    # that lists every process on the machine, and with many tasks at once on a busy machine
+    # that alone can take longer. The faults below still test the limit, with 1 second.
+    runner.DELETE_LIMIT_S = 30.0
     if os.environ.get("FAKE_SANDBOX_FAULT") == "no_launcher":
         runner.LAUNCHER = ["/nonexistent/sandbox"]
     if os.environ.get("FAKE_SANDBOX_FAULT") in ("run_hangs", "delete_hangs"):
