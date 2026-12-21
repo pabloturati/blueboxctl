@@ -43,6 +43,8 @@ from blueboxctl.gcp import (
     check_job,
     connect,
     execution_state,
+    log_line,
+    payload_text,
     refuse_redirects,
     require_sandbox_support,
     translated,
@@ -51,7 +53,15 @@ from blueboxctl.gcp import (
 )
 from blueboxctl.ledger import Ledger
 from blueboxctl.lifecycle import Lifecycle
-from blueboxctl.provider import JobSpec, JobView, ObjectView, execution_name, job_name, labels
+from blueboxctl.provider import (
+    JobSpec,
+    JobView,
+    LogLine,
+    ObjectView,
+    execution_name,
+    job_name,
+    labels,
+)
 
 CONFIG = parse_config(RAW_CONFIG)
 RUN = "r" + "a" * 12
@@ -489,6 +499,78 @@ def test_log_query_leaves_out_the_audit_entries() -> None:
     folder = f"projects/{CONFIG.project}/logs/run.googleapis.com%2F"
     only = f'AND logName=("{folder}stdout" OR "{folder}stderr")'
     assert logs.list_entries.call_args.kwargs["filter_"].endswith(only)
+
+
+@pytest.mark.parametrize(
+    ("payload", "text"),
+    [
+        ("plain line", "plain line"),
+        ({}, "{}"),
+        # As a parsed JSON line comes back: every number a double, keys in any order.
+        ({"b": 2.0, "a": True, "c": None}, '{"a": true, "b": 2, "c": null}'),
+        (
+            {"x": 0.5, "big": 2.0**60, "n": -3.0},
+            '{"big": 1.152921504606847e+18, "n": -3, "x": 0.5}',
+        ),
+        ({"list": [1.0, "s", {"k": 1.0}]}, '{"list": [1, "s", {"k": 1}]}'),
+        ({"text": 'caf\u00e9 "q"'}, '{"text": "caf\\u00e9 \\"q\\""}'),
+    ],
+)
+def test_a_json_line_is_given_back_as_json(payload: Any, text: str) -> None:
+    """Never Python's own notation (single quotes, True, None), never 2.0 for 2."""
+    assert payload_text(payload) == text
+    if isinstance(payload, dict):
+        assert json.loads(text) == payload, "the same values"
+
+
+def test_what_is_not_json_is_still_shown() -> None:
+    assert payload_text({"nan": float("nan")}) == "{'nan': nan}"
+    assert payload_text(None) == "None"
+
+
+def test_each_line_carries_its_time_entry_and_task() -> None:
+    entry = SimpleNamespace(
+        payload={"step": 3.0},
+        timestamp=datetime(2026, 12, 20, 1, 2, 3, 456000, tzinfo=UTC),
+        insert_id="abc123",
+        labels={"run.googleapis.com/task_index": "7", "other": "x"},
+    )
+    assert log_line(entry) == LogLine(
+        text='{"step": 3}',
+        timestamp="2026-12-20T01:02:03.456000Z",
+        insert_id="abc123",
+        task_index=7,
+    )
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"timestamp": datetime(2026, 12, 20)},  # no time zone: not guessed
+        {"timestamp": "2026-12-20"},
+        {"insert_id": 5},
+        {"insert_id": "x" * 201},
+        {"labels": {"run.googleapis.com/task_index": "-1"}},
+        {"labels": {"run.googleapis.com/task_index": "123456"}},
+        {"labels": {"run.googleapis.com/task_index": "\u0663"}},  # a digit, not 0-9
+        {"labels": "odd"},
+    ],
+)
+def test_an_odd_field_is_left_out_never_guessed(odd: dict[str, Any]) -> None:
+    line = log_line(SimpleNamespace(payload="x", **odd))
+    assert line.text == "x"
+    assert (line.timestamp, line.insert_id, line.task_index) == (None, None, None)
+
+
+def test_log_entries_and_lines_agree() -> None:
+    logs = MagicMock()
+    logs.list_entries.return_value = [
+        SimpleNamespace(payload={"n": 1.0}, insert_id="2"),
+        SimpleNamespace(payload="first", insert_id="1"),
+    ]
+    entries = provider(log_client=logs).log_entries("j", "j-x1")
+    assert [(line.text, line.insert_id) for line in entries] == [("first", "1"), ('{"n": 1}', "2")]
+    assert provider(log_client=logs).logs("j", "j-x1") == ["first", '{"n": 1}']
 
 
 # --- the environment ----------------------------------------------------------------------

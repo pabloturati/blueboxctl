@@ -6,10 +6,12 @@ Facts marked UNVERIFIED need a live run; see docs/provider-assumptions.md.
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from google.api import launch_stage_pb2  # type: ignore[import-untyped]
@@ -54,6 +56,7 @@ from .provider import (
     ExecutionView,
     JobSpec,
     JobView,
+    LogLine,
     ObjectView,
     TaskView,
     job_name,
@@ -561,6 +564,9 @@ class GoogleProvider:
                 return
 
     def logs(self, job: str, execution: str) -> list[str]:
+        return [line.text for line in self.log_entries(job, execution)]
+
+    def log_entries(self, job: str, execution: str) -> list[LogLine]:
         logs = f"projects/{self.config.project}/logs/run.googleapis.com%2F"
         query = (
             'resource.type="cloud_run_job" '
@@ -577,11 +583,54 @@ class GoogleProvider:
                 order_by="timestamp desc",  # a failure is explained at the end
                 max_results=MAX_LOG_LINES + 1,
             )
-            lines = [
-                entry.payload if isinstance(entry.payload, str) else str(entry.payload)
-                for entry in entries
-            ]
+            lines = [log_line(entry) for entry in entries]
             return lines[::-1]
+
+
+def _whole(value: Any) -> Any:
+    """Cloud Logging keeps every JSON number as a double: give whole ones back as integers."""
+    if isinstance(value, float) and value.is_integer() and abs(value) <= 2**53:
+        return int(value)
+    if isinstance(value, Mapping):
+        return {str(key): _whole(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_whole(item) for item in value]
+    return value
+
+
+def payload_text(payload: Any) -> str:
+    """A line as the script printed it, as near as the provider allows.
+
+    A line that was one JSON object may be stored parsed (``jsonPayload``). It is given back
+    as JSON, with sorted keys, never as Python's own notation. UNVERIFIED live (P5).
+    """
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, Mapping):
+        try:
+            return json.dumps(_whole(payload), sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            pass
+    return str(payload)
+
+
+def log_line(entry: Any) -> LogLine:
+    """Text, time, entry ID and task number. Anything odd is left out, never guessed."""
+    stamp = getattr(entry, "timestamp", None)
+    when = None
+    if isinstance(stamp, datetime) and stamp.tzinfo is not None:
+        when = stamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    insert_id = getattr(entry, "insert_id", None)
+    labels = getattr(entry, "labels", None)
+    task = labels.get("run.googleapis.com/task_index") if isinstance(labels, Mapping) else None
+    return LogLine(
+        text=payload_text(getattr(entry, "payload", None)),
+        timestamp=when,
+        insert_id=insert_id if isinstance(insert_id, str) and len(insert_id) <= 200 else None,
+        task_index=int(task)
+        if isinstance(task, str) and re.fullmatch(r"[0-9]{1,5}", task)
+        else None,
+    )
 
 
 def refuse_redirects(config: Config) -> None:

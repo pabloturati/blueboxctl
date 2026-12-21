@@ -98,6 +98,16 @@ class ObjectView:
 
 
 @dataclass(frozen=True)
+class LogLine:
+    """One log entry of the script's output. None where the provider did not say."""
+
+    text: str
+    timestamp: str | None = None  # UTC, ISO 8601
+    insert_id: str | None = None
+    task_index: int | None = None
+
+
+@dataclass(frozen=True)
 class BucketFacts:
     location: str
     soft_delete_seconds: int
@@ -109,8 +119,8 @@ class BucketFacts:
 class Provider(Protocol):
     """Reads return None for "not found". Failures raise the errors in errors.py.
 
-    ``logs`` returns the newest lines in time order: one more than ``MAX_LOG_LINES`` if
-    there are older ones that it leaves out.
+    ``log_entries`` returns the newest lines in time order: one more than ``MAX_LOG_LINES``
+    if there are older ones that it leaves out. ``logs`` is the same, as text only.
 
     While ``hurried`` is true, file calls give up soon when the network is gone.
     """
@@ -129,3 +139,4 @@ class Provider(Protocol):
     def download(self, item: ObjectView) -> bytes: ...
     def delete_object(self, item: ObjectView) -> None: ...
     def logs(self, job: str, execution: str) -> list[str]: ...
+    def log_entries(self, job: str, execution: str) -> list[LogLine]: ...

@@ -29,6 +29,7 @@ from ..provider import (
     ExecutionView,
     JobSpec,
     JobView,
+    LogLine,
     ObjectView,
     TaskView,
 )
@@ -292,6 +293,10 @@ class FakeCloud:
         if not path.exists():
             raise ProviderError("provider_rejected", "NotFound")
         return self._call("logs", lambda: path.read_text(errors="replace").splitlines())
+
+    def log_entries(self, job: str, execution: str) -> list[LogLine]:
+        """Text only: the simulated log has no times, entry IDs or task numbers."""
+        return [LogLine(line) for line in self.logs(job, execution)]
 
 
 def clean_environment() -> dict[str, str]:

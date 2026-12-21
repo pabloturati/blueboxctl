@@ -979,20 +979,32 @@ class App:
     def logs(self) -> int:
         run_id = self.lifecycle(provider=False).known(self.options.run).run_id
         lifecycle = self.lifecycle()  # logs are always read from the provider
-        lines = lifecycle.provider.logs(job_name(run_id), execution_name(run_id))
-        older = len(lines) > MAX_LOG_LINES
+        found = lifecycle.provider.log_entries(job_name(run_id), execution_name(run_id))
+        older = len(found) > MAX_LOG_LINES
         if older:
             print(
                 f"blueboxctl: earlier lines are missing; these are the newest {MAX_LOG_LINES}",
                 file=sys.stderr,
             )
-        lines = [clean_text(line) for line in lines[-MAX_LOG_LINES:]]
+        found = found[-MAX_LOG_LINES:]
+        lines = [clean_text(line.text) for line in found]
+        # The same lines with what the provider says about each; null where it says nothing.
+        entries = [
+            {
+                "text": text,
+                "timestamp": line.timestamp,
+                "insert_id": line.insert_id and clean_text(line.insert_id),
+                "task_index": line.task_index,
+            }
+            for text, line in zip(lines, found, strict=True)
+        ]
         self.show(
             {
                 "schema_version": 1,
                 "mode": self.mode,
                 "run_id": run_id,
                 "lines": lines,
+                "entries": entries,
                 "truncated": older,
             },
             "\n".join(lines),

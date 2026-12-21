@@ -15,7 +15,7 @@ from conftest import RAW_CONFIG, STUDY, Bench
 from blueboxctl import cli
 from blueboxctl.config import STARTUP_NOTE, Config, parse_config
 from blueboxctl.errors import InvalidInput, ProviderAmbiguous, ProviderAuthError, ProviderError
-from blueboxctl.provider import MAX_LOG_LINES, Provider, job_name
+from blueboxctl.provider import MAX_LOG_LINES, LogLine, Provider, job_name
 from blueboxctl.simulator.cloud import FakeCloud
 
 REPORT_KEYS = {
@@ -176,6 +176,35 @@ def test_cut_logs_show_the_newest_lines_and_say_so(
         assert (shown["truncated"], len(shown["lines"])) == (cut, MAX_LOG_LINES)
         assert shown["lines"][-1] == lines[-1]
         assert ("earlier lines are missing" in terminal.call("logs", data["run_id"])[2]) is cut
+
+
+def test_logs_json_adds_entries_and_keeps_the_lines(terminal: Terminal) -> None:
+    terminal.bench.script.write_text('import json\nprint(json.dumps({"n": 2, "ok": True}))')
+    _, data = terminal.json("run", "task.py", "--timeout", "20s")
+    code, shown = terminal.json("logs", data["run_id"])
+    assert code == 0
+    assert set(shown) == {"schema_version", "mode", "run_id", "lines", "entries", "truncated"}
+    assert '{"n": 2, "ok": true}' in shown["lines"]
+    assert [entry["text"] for entry in shown["entries"]] == shown["lines"]
+    for entry in shown["entries"]:  # the simulator records text only
+        assert (entry["timestamp"], entry["insert_id"], entry["task_index"]) == (None, None, None)
+
+
+def test_logs_json_shows_what_the_provider_says_of_each_line(
+    terminal: Terminal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, data = terminal.json("run", "task.py", "--timeout", "20s")
+    found = [
+        LogLine("a\x1b[31m", "2026-12-20T00:00:00Z", "id\x1b1", 0),
+        LogLine('{"n": 2}', None, None, 3),
+    ]
+    monkeypatch.setattr(terminal.bench.cloud, "log_entries", lambda *names: found)
+    _, shown = terminal.json("logs", data["run_id"])
+    assert shown["lines"] == ["a", '{"n": 2}']
+    assert shown["entries"] == [
+        {"text": "a", "timestamp": "2026-12-20T00:00:00Z", "insert_id": "id1", "task_index": 0},
+        {"text": '{"n": 2}', "timestamp": None, "insert_id": None, "task_index": 3},
+    ]
 
 
 def test_the_identity_that_acts_is_named(terminal: Terminal) -> None:
