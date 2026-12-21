@@ -32,6 +32,7 @@ from ..provider import (
     LogLine,
     ObjectView,
     TaskView,
+    job_labels,
 )
 from .sandbox import kill_seen, kill_tree, started
 
@@ -172,7 +173,7 @@ class FakeCloud:
             # The job comes last: a job without an execution could never be settled.
             execution = {"state": "pending", "created": self.now()}
             save(self._execution(name), execution | ({"start_refused": refused} if refused else {}))
-            save(self._job(spec.name), {"name": spec.name, "labels": spec.labels})
+            save(self._job(spec.name), {"name": spec.name, "labels": job_labels(spec)})
             with (self.root / "started.log").open("a") as log:
                 log.write(spec.name + "\n")
             plan = {

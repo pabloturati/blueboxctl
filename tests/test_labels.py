@@ -13,12 +13,14 @@ from typing import Any
 
 import pytest
 from conftest import Bench
+from google.cloud import run_v2
 from test_cli import Terminal
 from test_gcp import SPEC
 
-from blueboxctl.config import parse_labels
+from blueboxctl.config import Workload, parse_labels
 from blueboxctl.errors import InvalidInput, ProviderError
 from blueboxctl.gcp import build_job, check_job
+from blueboxctl.provider import NETWORK_LABEL, job_labels, labels
 
 RUN = ("run", "task.py", "--timeout", "1m", "--detach")
 
@@ -166,3 +168,77 @@ def test_a_wrong_label_on_the_command_line_sends_nothing(terminal: Terminal) -> 
     code, data = terminal.json(*RUN, "--label", "managed-by=me")
     assert (code, data["error"]["code"]) == (2, "reserved_label")
     assert terminal.connected == 0
+
+
+# --- the network-access label: only on a job that opts in ------------------------------------
+
+
+def sent_labels(job: run_v2.Job) -> tuple[dict[str, str], dict[str, str]]:
+    return dict(job.labels), dict(job.template.labels)
+
+
+def test_a_default_job_carries_exactly_the_labels_of_v020() -> None:
+    assert sent_labels(build_job(SPEC)) == (SPEC.labels, SPEC.labels)
+    assert job_labels(SPEC) == SPEC.labels
+
+
+def test_a_job_with_opt_in_network_says_so_on_the_job_and_its_executions() -> None:
+    online = replace(SPEC, network="internet")
+    job = build_job(online)
+    check_job(job, online)
+    wanted = SPEC.labels | {NETWORK_LABEL: "internet"}
+    assert sent_labels(job) == (wanted, wanted)
+    assert NETWORK_LABEL not in online.labels, "derived from the network, not passed in"
+
+
+def test_secrets_alone_add_no_label() -> None:
+    hidden = replace(SPEC, secrets=(("api", "api-token", "3"),))
+    assert sent_labels(build_job(hidden)) == (SPEC.labels, SPEC.labels)
+
+
+@pytest.mark.parametrize("where", ["job", "template"])
+@pytest.mark.parametrize("change", ["removed", "changed"])
+def test_the_last_look_catches_a_wrong_network_label(where: str, change: str) -> None:
+    online = replace(SPEC, network="internet")
+    job = build_job(online)
+    found = job.labels if where == "job" else job.template.labels
+    if change == "removed":
+        del found[NETWORK_LABEL]
+    else:
+        found[NETWORK_LABEL] = "none"
+    with pytest.raises(ProviderError) as caught:
+        check_job(job, online)
+    assert caught.value.code == "unsafe_job"
+
+
+def test_the_last_look_catches_a_network_label_on_a_default_job() -> None:
+    job = build_job(SPEC)
+    job.labels[NETWORK_LABEL] = "internet"
+    with pytest.raises(ProviderError):
+        check_job(job, SPEC)
+
+
+def test_nobody_else_can_set_the_network_label() -> None:
+    with pytest.raises(InvalidInput) as caught:
+        parse_labels([f"{NETWORK_LABEL}=internet"])
+    assert caught.value.code == "reserved_label"
+    forged = replace(SPEC, labels=SPEC.labels | {NETWORK_LABEL: "internet"})
+    with pytest.raises(ProviderError):
+        check_job(build_job(forged), forged)
+
+
+@pytest.mark.parametrize(("network", "label"), [("none", None), ("internet", "internet")])
+def test_the_run_s_job_has_the_label_and_is_still_its_own(
+    bench: Bench, network: str, label: str | None
+) -> None:
+    bench.config = replace(bench.config, workload=Workload(network=network))
+    lifecycle = bench.lifecycle()
+    record = lifecycle.submit(bench.request(labels=["team=data"]), bench.out())
+    (job,) = (bench.cloud.root / "jobs").glob("*.json")
+    found = json.loads(job.read_text())["labels"]
+    assert found.get(NETWORK_LABEL) == label
+    tool = labels(record.run_id, lifecycle.ledger.install_id, record.spec_hash)
+    assert found == tool | {"team": "data"} | ({NETWORK_LABEL: label} if label else {})
+    assert record.data["labels"] == {"team": "data"}, "the ledger keeps the caller's only"
+    assert lifecycle.finish(record.run_id).state == "closed", "ownership still holds"
+    assert bench.leftovers() == 0

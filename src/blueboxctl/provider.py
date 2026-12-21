@@ -57,6 +57,23 @@ class JobSpec:
     secret_delivery: str = "script-user"  # noqa: S105 - a mode's name, not a value
 
 
+NETWORK_LABEL = "bluebox-network"
+
+
+def job_labels(spec: JobSpec) -> dict[str, str]:
+    """The labels sent on the job and on its executions.
+
+    A job that opts in to network access also says so in a label, for audit and to match the
+    job, and perhaps billing data, with the run. It names the access only ("internet"), never
+    anything about secrets. A default job has none: its labels stay exactly ``spec.labels``,
+    as in v0.2.0. The caller cannot set this label: names that start with "bluebox" are the
+    tool's own.
+    """
+    if spec.network == "none":
+        return dict(spec.labels)
+    return dict(spec.labels) | {NETWORK_LABEL: spec.network}
+
+
 @dataclass(frozen=True)
 class JobView:
     name: str

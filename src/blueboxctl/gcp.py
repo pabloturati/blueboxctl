@@ -60,6 +60,7 @@ from .provider import (
     LogLine,
     ObjectView,
     TaskView,
+    job_labels,
     job_name,
     run_prefix,
 )
@@ -190,11 +191,11 @@ def build_job(spec: JobSpec) -> run_v2.Job:
         for name, secret, version in spec.secrets
     ]
     return run_v2.Job(
-        labels=spec.labels,
+        labels=job_labels(spec),
         launch_stage=launch_stage_pb2.BETA,
         start_execution_token=EXECUTION_TOKEN,
         template=run_v2.ExecutionTemplate(
-            labels=spec.labels,
+            labels=job_labels(spec),
             parallelism=spec.tasks,
             task_count=spec.tasks,
             template=run_v2.TaskTemplate(
@@ -277,12 +278,14 @@ def expected_job(spec: JobSpec) -> dict[str, Any]:
         "service_account": spec.worker_identity,
         "execution_environment": "EXECUTION_ENVIRONMENT_GEN2",
     }
+    # Written out here too, apart from job_labels: only a job with opt-in access has it.
+    sent = spec.labels | ({} if spec.network == "none" else {"bluebox-network": spec.network})
     return {
-        "labels": spec.labels,
+        "labels": sent,
         "launch_stage": "BETA",
         "start_execution_token": "x1",
         "template": {
-            "labels": spec.labels,
+            "labels": sent,
             "parallelism": spec.tasks,
             "task_count": spec.tasks,
             "template": task,
