@@ -141,7 +141,9 @@ def test_list_shows_when_each_run_was_made_its_key_and_labels(terminal: Terminal
         "created",
         "idempotency_key",
         "labels",
+        "access",
     }
+    assert row["access"] == {"network": "none", "secrets": []}
 
 
 def test_a_run_recorded_before_this_version_lists_null_and_no_labels(
@@ -151,12 +153,13 @@ def test_a_run_recorded_before_this_version_lists_null_and_no_labels(
     ledger = terminal.bench.lifecycle().ledger
     (record,) = ledger.all()
     data: dict[str, Any] = dict(record.data)
-    del data["labels"], data["idempotency_key"]
+    del data["labels"], data["idempotency_key"], data["access"]
     ledger.db.execute(
         "UPDATE runs SET data = ? WHERE run_id = ?", (json.dumps(data), record.run_id)
     )
     (row,) = terminal.json("list")[1]["runs"]
     assert (row["idempotency_key"], row["labels"]) == (None, {})
+    assert row["access"] == {"network": "none", "secrets": []}, "what such a run had"
 
 
 def test_a_wrong_label_on_the_command_line_sends_nothing(terminal: Terminal) -> None:

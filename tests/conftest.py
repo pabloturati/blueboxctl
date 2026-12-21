@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
+import stat
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +74,18 @@ def no_network(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("NO_GCE_CHECK", "true")
     for name in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def deletable(tmp_path: Path) -> Iterator[None]:
+    """The simulator write-protects its copies of read-only volumes. Give the folders back
+    their owner's write permission, so that pytest can delete them later without warnings."""
+    yield
+    for folder, _, _ in os.walk(tmp_path):
+        with contextlib.suppress(OSError):
+            mode = os.lstat(folder).st_mode
+            if not stat.S_ISLNK(mode) and not mode & stat.S_IWUSR:
+                os.chmod(folder, stat.S_IMODE(mode) | stat.S_IWUSR)
 
 
 class FakeClock:

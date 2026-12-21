@@ -64,6 +64,7 @@ from .ledger import (
     utc_day,
 )
 from .lifecycle import (
+    NO_ACCESS,
     Clock,
     Lifecycle,
     access_warnings,
@@ -1033,6 +1034,7 @@ class App:
                 # Not recorded before this version: null and {} then.
                 "idempotency_key": record.data.get("idempotency_key"),
                 "labels": record.data.get("labels", {}),
+                "access": record.data.get("access", NO_ACCESS),
             }
             for record in records
         ]
