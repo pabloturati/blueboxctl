@@ -55,10 +55,12 @@ from .errors import (
 from .estimate import packaged_table
 from .ledger import (
     LEDGER_FILE,
+    Custody,
     Ledger,
     Pin,
     Record,
     create_ledger,
+    custody_refused,
     missing_ledger,
     read_only,
     utc_day,
@@ -299,11 +301,44 @@ def build_parser() -> Parser:
         help="with --pin-policy: replace a pin to other settings, on purpose. Each pin is "
         "kept in an append-only record in the ledger",
     )
+    custody = init.add_mutually_exclusive_group()
+    custody.add_argument(
+        "--freeze",
+        action="store_true",
+        help="stop this ledger from taking new runs: `plan` and `run` are refused "
+        "(ledger_frozen), also for older versions. The runs it holds can still be followed, "
+        "cancelled and settled. The first step of moving a ledger",
+    )
+    custody.add_argument(
+        "--activate",
+        action="store_true",
+        help="let a frozen ledger take new runs again, or start using a copy made by "
+        "`blueboxctl backup` where it now is. Never possible for a retired ledger",
+    )
     init.add_argument(
         "--reason",
         metavar="TEXT",
-        help="with --pin-policy: a short note kept with the pin in that record",
+        help="with --pin-policy, --freeze or --activate: a short note kept in the ledger's "
+        "append-only record",
     )
+    backup = add(
+        "backup",
+        "Copy the ledger to a new file with SQLite's backup API, consistently, while no run "
+        "can change. The copy takes no runs until `blueboxctl init --activate` is run where "
+        "it is used. Contacts nothing.",
+    )
+    backup.add_argument("path", type=Path, metavar="PATH", help="the new file; never overwritten")
+    backup.add_argument(
+        "--retire",
+        action="store_true",
+        help="hand the ledger over: needs a frozen ledger in which every run is finished, and "
+        "retires it for good once the copy is complete. A retired ledger takes no run and "
+        "changes no run; only the copy can be activated",
+    )
+    backup.add_argument(
+        "--reason", metavar="TEXT", help="a short note kept in the ledger's append-only record"
+    )
+    _simulate_option(backup, "copy the simulated ledger instead")
     budget = add(
         "budget",
         "Show the limits, today's reservations and the price table's dates. Reads the "
@@ -410,6 +445,16 @@ _HINTS = {
     "state_path_link": "use the folder's real path, not a link",
     "policy_changed": "undo the change to the configuration, or pin the new settings on "
     "purpose: `blueboxctl init --pin-policy --accept-policy-change`",
+    "ledger_frozen": "it was frozen on purpose; `blueboxctl budget` says when and why. Its runs "
+    "can still be followed and settled. To take new runs here again: "
+    '`blueboxctl init --activate --reason "why"`',
+    "ledger_retired": "this copy was retired when the ledger was handed over; use the active "
+    "copy where it went. Going back is a new hand-over from that copy, never this file",
+    "ledger_not_frozen": 'freeze it first (`blueboxctl init --freeze --reason "why"`), then '
+    "settle every run",
+    "ledger_busy": "settle every run first: `blueboxctl list --active`, then fetch, cancel or "
+    "reconcile each one",
+    "backup_exists": "name a new file; a backup never replaces anything",
 }
 _HINTS["workload_changed"] = _HINTS["settings_changed"] = _HINTS["policy_changed"]
 
@@ -789,7 +834,8 @@ class App:
         offline = options.command == "plan" or getattr(options, "dry_run", False)
         named_elsewhere = options.config or os.environ.get("BLUEBOX_CONFIG")
         pin = getattr(options, "pin_policy", False)
-        if options.command == "init" and not pin and not named_elsewhere and not path.exists():
+        ledger_only = options.command in ("init", "backup") and not pin
+        if ledger_only and not named_elsewhere and not path.exists():
             return _example_config(simulated=False)  # a ledger needs no configuration
         if offline and not named_elsewhere and not path.exists():
             self.warnings.append(_EXAMPLE_CONFIG)
@@ -835,6 +881,10 @@ class App:
             ledger = Ledger(self.state, self.mode)
         try:
             self.check_binding(ledger.path, ledger.install_id, ledger.bound)
+            # A retired copy is only looked at. A frozen one still settles its runs.
+            custody = ledger.custody
+            if custody.state == "retired" and self.options.command != "list":
+                raise custody_refused(custody, ledger.path)
         except BlueBoxError:
             ledger.db.close()
             raise
@@ -1094,11 +1144,16 @@ class App:
         options = self.options
         if options.accept_policy_change and not options.pin_policy:
             raise InvalidInput("usage", "--accept-policy-change only goes with --pin-policy")
-        if options.reason is not None and not options.pin_policy:
-            raise InvalidInput("usage", "--reason only goes with --pin-policy")
-        reason = options.reason
-        if reason is not None and not (0 < len(reason) <= 200 and reason.isprintable()):
-            raise InvalidInput("usage", "--reason is up to 200 printable characters")
+        custody = "frozen" if options.freeze else "active" if options.activate else None
+        if custody and (options.new_ledger or options.pin_policy):
+            raise InvalidInput(
+                "usage", "--freeze and --activate go alone, not with --new-ledger or --pin-policy"
+            )
+        if options.reason is not None and not (options.pin_policy or custody):
+            raise InvalidInput(
+                "usage", "--reason only goes with --pin-policy, --freeze or --activate"
+            )
+        reason = _reason(options.reason)
         folder = self.state
         self.check_state_path(folder)
         if options.new_ledger:
@@ -1125,14 +1180,21 @@ class App:
                     )
                 raise
             self.check_binding(ledger.path, ledger.install_id, ledger.bound)
-        changed = options.pin_policy and ledger.pin_settings(
-            settings_version(self.config),
-            settings_parts(self.config),
-            change=options.accept_policy_change,
-            now=self.clock.now(),
-            tool_version=__version__,
-            reason=reason,
-        )
+        try:
+            changed = options.pin_policy and ledger.pin_settings(
+                settings_version(self.config),
+                settings_parts(self.config),
+                change=options.accept_policy_change,
+                now=self.clock.now(),
+                tool_version=__version__,
+                reason=reason,
+            )
+            moved = custody is not None and ledger.set_custody(
+                custody, now=self.clock.now(), tool_version=__version__, reason=reason
+            )
+        except BlueBoxError:
+            ledger.db.close()
+            raise
         summary = read_only(folder, self.mode, self.clock.now())
         assert summary is not None  # it was just opened
         data = {
@@ -1143,6 +1205,8 @@ class App:
             "install_id": ledger.install_id,
             "bound": ledger.bound,
             "pin_changed": changed,
+            "custody": _custody_fields(summary.custody),
+            "custody_changed": moved,
         } | _pin_fields(summary.pins, summary.pin)
         verb = "Created a NEW, empty ledger" if options.new_ledger else "Ledger"
         lines = [f"{verb}: {ledger.path} (install {ledger.install_id})"]
@@ -1159,8 +1223,59 @@ class App:
                 + (" (new)" if changed else "")
                 + f"; {summary.pins} pin{'s' if summary.pins != 1 else ''} recorded"
             )
+        if line := _custody_line(summary.custody, moved):
+            lines.append(line)
         self.show(data, "\n".join(lines))
         ledger.db.close()
+        return EXIT_OK
+
+    def backup(self) -> int:
+        """Copy the ledger consistently; with --retire, hand it over. Never creates a ledger."""
+        options = self.options
+        reason = _reason(options.reason)
+        target = options.path.absolute()
+        if not target.parent.is_dir():
+            raise InvalidInput("usage", f"{target.parent} is not a folder")
+        folder = self.state
+        self.check_state_path(folder)
+        ledger = Ledger(folder, self.mode, create=False)
+        try:
+            self.check_binding(ledger.path, ledger.install_id, ledger.bound)
+            made = ledger.backup(
+                target,
+                retire=options.retire,
+                now=self.clock.now(),
+                tool_version=__version__,
+                reason=reason,
+            )
+        finally:
+            ledger.db.close()
+        data = {
+            "schema_version": 1,
+            "mode": self.mode,
+            "ledger": str(ledger.path),
+            "backup": str(made.path),
+            "install_id": made.install_id,
+            "handover": made.handover,
+            "retired": made.retired,
+            "runs": made.runs,
+            "content_sha256": made.digest,
+            "file_sha256": made.file_sha256,
+        }
+        lines = [
+            f"Backup      {made.path} (install {made.install_id}), a consistent copy of "
+            f"{ledger.path}",
+            f"            {made.runs} run{'s' if made.runs != 1 else ''}; content sha256 "
+            f"{made.digest}; file sha256 {made.file_sha256}",
+            f"            hand-over {made.handover}; the copy is frozen and takes no runs until "
+            "`blueboxctl init --activate` is run where it is used",
+        ]
+        if made.retired:
+            lines.append(
+                f"Retired     {ledger.path}, for good: it takes no run and changes no run. Only "
+                "the copy can be activated"
+            )
+        self.show(data, "\n".join(lines))
         return EXIT_OK
 
     def budget(self) -> int:
@@ -1199,6 +1314,8 @@ class App:
                 "bound": bool(found and found.bound),
                 "created": None if created is None else _utc(created),
                 "created_by": found.created_by if found else None,
+                "custody": _custody_fields(found.custody) if found else None,
+                "content_sha256": found.digest if found else None,
             }
             | _pin_fields(found.pins if found else 0, pin),
             "today_utc": utc_day(now),
@@ -1221,6 +1338,8 @@ class App:
         if pin is not None:
             state = "match" if pin.version == current else "DIFFER: runs are refused"
             pinned = [f"Pinned      settings {pin.version[:12]}; this configuration's {state}"]
+        line = _custody_line(found.custody) if found else None
+        custody = [line] if line else []
         text = "\n".join(
             [
                 f"Ledger      {place}{'; strict' if self.strict else ''}"
@@ -1232,10 +1351,42 @@ class App:
                 f"Prices      dated {as_of}, usable until {until}"
                 + ("" if usable else " (STALE: runs are refused)"),
                 *pinned,
+                *custody,
             ]
         )
         self.show(data, text)
         return EXIT_OK
+
+
+def _reason(reason: str | None) -> str | None:
+    if reason is not None and not (0 < len(reason) <= 200 and reason.isprintable()):
+        raise InvalidInput("usage", "--reason is up to 200 printable characters")
+    return reason
+
+
+def _custody_fields(custody: Custody) -> dict[str, Any]:
+    """Whether this copy takes new runs, and since when and why, from its append-only record."""
+    return {
+        "state": custody.state,
+        "since": None if custody.unix is None else _utc(custody.unix),
+        "reason": custody.reason,
+        "handover": custody.handover,
+        "records": custody.records,
+    }
+
+
+def _custody_line(custody: Custody, changed: bool = False) -> str | None:
+    """Only for a ledger that is not plainly active, or that just changed."""
+    if custody.state == "active" and not changed:
+        return None
+    since = "" if custody.unix is None else f" since {_utc(custody.unix)}"
+    why = f" ({clean_text(custody.reason)})" if custody.reason else ""
+    meaning = {
+        "active": ": takes new runs",
+        "frozen": ": new runs are refused; its runs can still be settled",
+        "retired": f", hand-over {custody.handover}: it takes no run and changes no run",
+    }[custody.state]
+    return f"Custody     {custody.state.upper()}{since}{why}{meaning}"
 
 
 def _pin_fields(count: int, pin: Pin | None) -> dict[str, Any]:
@@ -1286,6 +1437,15 @@ def main(
                 print("blueboxctl: no cloud job was created", file=sys.stderr)
         return error.exit_code
     except KeyboardInterrupt:
+        if arguments and arguments[0] == "backup":
+            print(
+                "blueboxctl: interrupted. "
+                + _with_options("`blueboxctl budget` says whether the ledger was retired", extra)
+                + "; if it was not, it is still the one in use, and a copy may be left at the "
+                "path given: delete that copy",
+                file=sys.stderr,
+            )
+            return EXIT_UNCERTAIN
         print(
             "blueboxctl: interrupted. A submitted run may still be active in the cloud; "
             + _with_options("check `blueboxctl list --active`", extra),

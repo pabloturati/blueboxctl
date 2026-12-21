@@ -2,13 +2,15 @@
 
 SQLite's write lock makes "check the limits, then reserve" one step for every
 process that uses the same state folder. Other machines, and another ``BLUEBOX_STATE`` on
-this one, start from zero: this is not a shared budget.
+this one, start from zero: this is not a shared budget. To move a ledger, it is frozen,
+copied with SQLite's backup API and retired, and the copy is activated where it goes.
 """
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -113,6 +115,119 @@ END""",
     f"CREATE TRIGGER IF NOT EXISTS meta_kept_delete BEFORE DELETE ON meta "
     f"WHEN OLD.name IN {_KEPT} {_IDENTITY}",
 )
+
+
+# Custody: whether this copy of the ledger may take new runs. "frozen" takes none, while the
+# runs it holds can still be followed and settled; "retired" takes none and changes none, for
+# good. An append-only record again; its newest row is the state, and a ledger without one is
+# "active", as before. SQLite itself refuses a new run on a frozen or retired ledger, so a
+# version that knows nothing of custody (v0.2.0 included) is refused too.
+#
+# These are marks inside one file. A copy made by other means keeps the mark it had then, and
+# nothing here can tell two such copies apart: what stops another copy from submitting is
+# that only one computer holds the right to act as the submitter identity.
+CUSTODY_STATES = ("active", "frozen", "retired")
+_LATEST = "(SELECT state FROM custody ORDER BY seq DESC LIMIT 1)"
+_RETIRED = "BEGIN SELECT RAISE(ABORT, 'blueboxctl: this ledger is retired'); END"
+_CUSTODY = (
+    """CREATE TABLE IF NOT EXISTS custody (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  state TEXT NOT NULL CHECK (state IN ('active', 'frozen', 'retired')),
+  unix REAL NOT NULL,
+  tool_version TEXT NOT NULL,
+  reason TEXT,
+  handover TEXT
+)""",
+    "CREATE TRIGGER IF NOT EXISTS custody_kept_update BEFORE UPDATE ON custody "
+    "BEGIN SELECT RAISE(ABORT, 'blueboxctl: the record of custody is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS custody_kept_delete BEFORE DELETE ON custody "
+    "BEGIN SELECT RAISE(ABORT, 'blueboxctl: the record of custody is append-only'); END",
+    f"CREATE TRIGGER IF NOT EXISTS custody_retired_for_good BEFORE INSERT ON custody "
+    f"WHEN {_LATEST} = 'retired' {_RETIRED}",
+    f"""CREATE TRIGGER IF NOT EXISTS custody_no_new_runs BEFORE INSERT ON runs
+WHEN {_LATEST} IN ('frozen', 'retired')
+BEGIN
+  SELECT RAISE(ABORT, 'blueboxctl: this ledger takes no new runs');
+END""",
+    f"CREATE TRIGGER IF NOT EXISTS custody_retired_update BEFORE UPDATE ON runs "
+    f"WHEN {_LATEST} = 'retired' {_RETIRED}",
+    f"CREATE TRIGGER IF NOT EXISTS custody_retired_delete BEFORE DELETE ON runs "
+    f"WHEN {_LATEST} = 'retired' {_RETIRED}",
+)
+
+
+@dataclass(frozen=True)
+class Custody:
+    """The newest row of the record of custody, and how many rows there are."""
+
+    state: str
+    unix: float | None
+    reason: str | None
+    handover: str | None
+    records: int
+
+
+ACTIVE = Custody("active", None, None, None, 0)
+
+
+def _custody(db: sqlite3.Connection) -> Custody:
+    found = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'custody'")
+    if found.fetchone():
+        (count,) = db.execute("SELECT COUNT(*) FROM custody").fetchone()
+        row = db.execute(
+            "SELECT state, unix, reason, handover FROM custody ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return Custody(row[0], row[1], row[2], row[3], int(count))
+    return ACTIVE
+
+
+def custody_refused(custody: Custody, path: Path) -> PolicyRefused:
+    when = "" if custody.unix is None else utc_text(custody.unix)
+    if custody.state == "retired":
+        return PolicyRefused(
+            "ledger_retired",
+            f"the ledger {path} was retired at {when or 'a hand-over'} (hand-over "
+            f"{custody.handover}); it takes no run and changes no run",
+        )
+    since = f" since {when}" if when else ""
+    return PolicyRefused(
+        "ledger_frozen", f"the ledger {path} is frozen{since}, so it takes no new run"
+    )
+
+
+def utc_text(unix: float) -> str:
+    return datetime.fromtimestamp(unix, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def content_digest(db: sqlite3.Connection) -> str:
+    """One hash of what the ledger holds: its identity, its runs and its pins.
+
+    The record of custody is left out, because a hand-over changes it on purpose on both
+    sides. A copy and its original have the same digest; any changed, missing or added run,
+    pin or identity row changes it.
+    """
+    digest = hashlib.sha256()
+    tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table, order in (("meta", "name"), ("runs", "run_id"), ("pins", "seq")):
+        digest.update(f"{table}\n".encode())
+        if table in tables:
+            for row in db.execute(f"SELECT * FROM {table} ORDER BY {order}"):  # noqa: S608
+                digest.update(json.dumps(list(row)).encode() + b"\n")
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class Backup:
+    """What ``backup`` made."""
+
+    path: Path
+    install_id: str
+    handover: str
+    retired: bool
+    runs: int
+    digest: str
+    file_sha256: str
 
 
 @dataclass(frozen=True)
@@ -234,6 +349,8 @@ class Summary:
     created_by: str | None
     pins: int
     pin: Pin | None
+    custody: Custody = ACTIVE
+    digest: str | None = None
 
 
 def read_only(folder: Path, mode: str, now: float) -> Summary | None:
@@ -269,6 +386,8 @@ def read_only(folder: Path, mode: str, now: float) -> Summary | None:
         count, pin = _pins(db)
         bound = _meta(db, "bound") == "1"
         created_by = _meta(db, "created_by")
+        custody = _custody(db)
+        digest = content_digest(db)
     except sqlite3.DatabaseError as error:
         raise _classified(error, path) from None
     finally:
@@ -282,6 +401,8 @@ def read_only(folder: Path, mode: str, now: float) -> Summary | None:
         created_by,
         count,
         pin,
+        custody,
+        digest,
     )
 
 
@@ -420,6 +541,138 @@ class Ledger:
     def pin(self) -> Pin | None:
         return _pins(self.db)[1]
 
+    @property
+    def custody(self) -> Custody:
+        return _custody(self.db)
+
+    def check_custody(self) -> None:
+        """Only an active ledger takes a new run."""
+        if (custody := self.custody).state != "active":
+            raise custody_refused(custody, self.path)
+
+    def set_custody(self, state: str, *, now: float, tool_version: str, reason: str | None) -> bool:
+        """Freeze ("frozen") or activate ("active") on purpose. Returns whether it changed.
+
+        A retired ledger stays retired; only ``backup --retire`` retires one.
+        """
+        if state not in ("frozen", "active"):
+            raise ValueError(state)
+        with self._write() as db:
+            current = _custody(db)
+            if current.state == "retired":
+                raise custody_refused(current, self.path)
+            if current.state == state:
+                return False
+            for statement in _CUSTODY:
+                db.execute(statement)
+            db.execute(
+                "INSERT INTO custody (state, unix, tool_version, reason) VALUES (?, ?, ?, ?)",
+                (state, now, tool_version, reason),
+            )
+        return True
+
+    def backup(
+        self,
+        target: Path,
+        *,
+        retire: bool,
+        now: float,
+        tool_version: str,
+        reason: str | None,
+    ) -> Backup:
+        """A consistent copy, made with SQLite's backup API, never over an existing file.
+
+        The copy is frozen: it takes no run until it is activated where it is used. While
+        it is made, this ledger is locked for writing, so no run changes in between. With
+        ``retire``, this is the hand-over: it needs a frozen ledger in which every run is
+        finished, and it retires this ledger, for good, once the copy is complete and in
+        place. Both carry the same hand-over ID. If it is cut off before that, this ledger
+        is still the frozen original and the copy, if there is one, was never activated.
+        """
+        if os.path.lexists(target):
+            raise InvalidInput("backup_exists", f"{target} already exists")
+        handover = secrets.token_hex(8)
+        with self._write() as db:  # no other process can write until this ends
+            current = _custody(db)
+            if current.state == "retired":
+                raise custody_refused(current, self.path)
+            if retire and current.state != "frozen":
+                raise InvalidInput(
+                    "ledger_not_frozen",
+                    f"the ledger {self.path} is {current.state}; it is retired only from frozen",
+                )
+            marks = ",".join("?" * len(DONE_STATES))
+            (unfinished,) = db.execute(
+                f"SELECT COUNT(*) FROM runs WHERE state NOT IN ({marks})",  # noqa: S608
+                DONE_STATES,
+            ).fetchone()
+            if retire and unfinished:
+                raise PolicyRefused(
+                    "ledger_busy",
+                    f"{unfinished} run{'s are' if unfinished > 1 else ' is'} not finished; a "
+                    "ledger is handed over only when every run is closed or voided",
+                )
+            (runs,) = db.execute("SELECT COUNT(*) FROM runs").fetchone()
+            made = self._copy(target, handover, now, tool_version, reason)
+            if retire:
+                for statement in _CUSTODY:
+                    db.execute(statement)
+                db.execute(
+                    "INSERT INTO custody (state, unix, tool_version, reason, handover) "
+                    "VALUES ('retired', ?, ?, ?, ?)",
+                    (now, tool_version, reason, handover),
+                )
+        return Backup(target, self.install_id, handover, retire, int(runs), *made)
+
+    def _copy(
+        self, target: Path, handover: str, now: float, tool_version: str, reason: str | None
+    ) -> tuple[str, str]:
+        """Copy, mark the copy frozen, check it, and only then link it into place."""
+        side = target.parent / f".{target.name}.new-{secrets.token_hex(4)}"
+        os.close(os.open(side, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+        try:
+            # A second connection: this one holds the write lock, which still lets it read.
+            source = sqlite3.connect(
+                f"{self.path.absolute().as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S
+            )
+            copy = sqlite3.connect(side, isolation_level=None)
+            try:
+                source.backup(copy)
+                copy.execute("BEGIN IMMEDIATE")
+                for statement in _CUSTODY:
+                    copy.execute(statement)
+                copy.execute(
+                    "INSERT INTO custody (state, unix, tool_version, reason, handover) "
+                    "VALUES ('frozen', ?, ?, ?, ?)",
+                    (now, tool_version, reason or "a copy made by backup", handover),
+                )
+                copy.execute("COMMIT")
+                (check,) = copy.execute("PRAGMA integrity_check").fetchone()
+                digest = content_digest(copy)
+            finally:
+                source.close()
+                copy.close()
+            if check != "ok":
+                raise InvalidInput("backup_failed", f"the copy failed SQLite's check ({check})")
+            with open(side, "rb") as handle:
+                file_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+                os.fsync(handle.fileno())
+            try:
+                os.link(side, target)  # refuses, like O_EXCL, if one appeared
+            except FileExistsError:
+                raise InvalidInput("backup_exists", f"{target} appeared meanwhile") from None
+            with contextlib.suppress(OSError):
+                folder = os.open(target.parent, os.O_RDONLY)
+                try:
+                    os.fsync(folder)
+                finally:
+                    os.close(folder)
+        finally:
+            for leftover in (side, side.with_name(f"{side.name}-journal")):
+                with contextlib.suppress(OSError):
+                    leftover.unlink()
+        return digest, file_sha256
+
     def check_settings(self, current: str, parts: dict[str, str] | None = None) -> None:
         pin = self.pin
         if pin is not None and pin.version != current:
@@ -441,6 +694,8 @@ class Ledger:
         Each pin is a new row of an append-only record, written in the same transaction.
         """
         with self._write() as db:
+            if (custody := _custody(db)).state == "retired":
+                raise custody_refused(custody, self.path)
             db.execute("SELECT json_extract('{}', '$.x')")  # fails here if SQLite lacks JSON
             for statement in _PINS:
                 db.execute(statement)
@@ -482,6 +737,9 @@ class Ledger:
     ) -> tuple[Record, bool]:
         """Return the run and whether it is new. Checking and reserving are atomic."""
         with self._write() as db:
+            # First, and in the same transaction: a freeze that came first is never missed.
+            if (custody := _custody(db)).state != "active":
+                raise custody_refused(custody, self.path)
             # A voided run certainly never became a job, so its key is free again.
             earlier = self.find(run_id)
             if earlier is not None and earlier.state == "voided":

@@ -227,7 +227,8 @@ class Lifecycle:
     # --- planning: no provider access -------------------------------------------------
 
     def price(self, request: Request) -> Estimate:
-        """Also the first check of pinned settings, before any client is made."""
+        """Also the first check of custody and pinned settings, before any client is made."""
+        self.ledger.check_custody()
         self.ledger.check_settings(settings_version(self.config), settings_parts(self.config))
         today: date = datetime.fromtimestamp(self.clock.now(), UTC).date()
         prices: Prices = load_prices(

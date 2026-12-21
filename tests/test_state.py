@@ -626,6 +626,8 @@ def test_budget_without_a_ledger_creates_nothing(terminal: Terminal) -> None:
         "bound": False,
         "created": None,
         "created_by": None,
+        "custody": None,
+        "content_sha256": None,
         "pinned_settings": None,
         "pins": 0,
         "last_pin": None,
