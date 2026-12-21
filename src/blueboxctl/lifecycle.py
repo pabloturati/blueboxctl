@@ -831,7 +831,12 @@ class Lifecycle:
         if record.state in ("submitting", "submit_unknown"):
             with self.ledger.run_lock(run_id):
                 record = self._settle_submission(self.ledger.get(run_id))
-        if record.state not in ("collected", "cleaning", "cleanup_failed"):
+        # A run recorded as never started had its job seen gone first (_withdraw): there is
+        # nothing to watch or collect, only its files to clean up, as an interrupted
+        # settlement would have done.
+        if record.state not in ("collected", "cleaning", "cleanup_failed") and not withdrawn(
+            record
+        ):
             record, execution, job = self.wait(record)
             with self.ledger.run_lock(run_id):
                 record = self.ledger.get(run_id)
@@ -1421,6 +1426,11 @@ def nothing_sent(record: Record | None) -> bool:
     if record is None:
         return True
     return record.state in ("prepared", "voided") and record.data.get("uploads") == "none"
+
+
+def withdrawn(record: Record) -> bool:
+    """Recorded as never started. `_withdraw` writes this only once the job was seen gone."""
+    return bool((record.data.get("workload") or {}).get("category") == "start_refused")
 
 
 def cleanup_failed(record: Record) -> bool:
