@@ -11,12 +11,10 @@ record in the ledger.
 
 from __future__ import annotations
 
-import io
 import json
 import sqlite3
 import subprocess
 import sys
-import tarfile
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -33,7 +31,6 @@ from blueboxctl.ledger import Ledger, create_ledger
 
 RUN = ("run", "task.py", "--timeout", "1m", "--detach")
 PIN = ("init", "--new-ledger", "--pin-policy")
-REPOSITORY = Path(__file__).resolve().parents[1]
 NETWORK = '\n[workload]\nnetwork = "internet"\n'
 SECRETS = '\n[workload.secrets]\napi = "projects/example-project/secrets/api-token/versions/3"\n'
 
@@ -308,24 +305,6 @@ except sqlite3.IntegrityError as error:
     print("refused:", error)
 print("uploads:", cloud.writes)
 """
-
-
-@pytest.fixture(scope="module")
-def v020(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The real v0.2.0 source, from this clone's tag. Skipped where the tag is absent."""
-    try:
-        archive = subprocess.run(
-            ["git", "-C", str(REPOSITORY), "archive", "v0.2.0", "src/blueboxctl"],
-            capture_output=True,
-            check=True,
-            timeout=60,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("the v0.2.0 tag is not in this clone (a shallow checkout)")
-    folder = tmp_path_factory.mktemp("v020")
-    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
-        bundle.extractall(folder, filter="data")
-    return folder / "src"
 
 
 def old_run(v020: Path, bench: Bench, state: Path, name: str) -> str:

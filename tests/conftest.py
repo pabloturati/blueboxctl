@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import socket
 import stat
+import subprocess
+import tarfile
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -20,6 +23,7 @@ from blueboxctl.ledger import Ledger
 from blueboxctl.lifecycle import Lifecycle
 from blueboxctl.simulator.cloud import FakeCloud
 
+REPOSITORY = Path(__file__).resolve().parents[1]
 IMAGE = "python:3.12.13-slim@sha256:" + "a" * 64
 RAW_CONFIG: dict[str, Any] = {
     "schema_version": 1,
@@ -74,6 +78,24 @@ def no_network(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("NO_GCE_CHECK", "true")
     for name in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope="session")
+def v020(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The real v0.2.0 source, from this clone's tag. Skipped where the tag is absent."""
+    try:
+        archive = subprocess.run(
+            ["git", "-C", str(REPOSITORY), "archive", "v0.2.0", "src/blueboxctl"],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("the v0.2.0 tag is not in this clone (a shallow checkout)")
+    folder = tmp_path_factory.mktemp("v020")
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        bundle.extractall(folder, filter="data")
+    return folder / "src"
 
 
 @pytest.fixture(autouse=True)
