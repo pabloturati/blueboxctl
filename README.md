@@ -359,7 +359,7 @@ After a verified cleanup, the job and the run's files are gone. Log entries stay
 
 ## JSON output
 
-`--json` prints one document. Fields are added over time, not renamed or removed. `mode` is `live`, `simulated` or `dry_run`. Three separate facts about a run:
+`--json` prints one document. Fields are added over time, not renamed or removed; `schema_version` stays `1` while that holds, so a reader should ignore fields it does not know. `mode` is `live`, `simulated` or `dry_run`. Three separate facts about a run:
 
 | Field | Values |
 | --- | --- |

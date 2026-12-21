@@ -75,3 +75,100 @@ def test_a_default_job_and_request_are_byte_identical_to_v020(v020: Path, tmp_pa
     job = run_v2.Job.pb(build_job(JobSpec(**FIELDS)))
     assert job.SerializeToString(deterministic=True).hex() == old["job"]
     assert request.spec_hash(config) == old["spec_hash"]
+
+
+# --- the JSON a caller of v0.2.0 reads ------------------------------------------------------
+#
+# The README promises, since v0.2.0: "Fields are added over time, not renamed or removed."
+# So a caller of v0.2.0 must find every field it knew, with the same value for the same
+# request, and may meet new ones. These tests run both versions side by side and hold the
+# new fields to the short list below. Exact key sets elsewhere in the tests pin today's set;
+# changing them is a deliberate, documented addition, never a rename or a removal.
+
+CODE = """
+import contextlib, io, json, sys
+from datetime import UTC, datetime
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import blueboxctl
+assert blueboxctl.__file__.startswith(sys.argv[1]), "the code that was asked for"
+what, folder = sys.argv[2], Path(sys.argv[3])
+if what == "dry-run":
+    from blueboxctl.cli import main
+    shown = io.StringIO()
+    with contextlib.redirect_stdout(shown):
+        code = main(["run", "example:split", "--tasks", "3", "--timeout", "1m", "--dry-run",
+                     "--json"])
+    assert code == 0, shown.getvalue()
+    print(shown.getvalue().strip())
+else:
+    from blueboxctl.config import build_request, parse_config
+    from blueboxctl.estimate import packaged_table
+    from blueboxctl.ledger import Ledger
+    from blueboxctl.lifecycle import Lifecycle, report
+    from blueboxctl.simulator.cloud import FakeCloud
+    config = parse_config(json.loads(sys.argv[4]))
+    table = packaged_table()
+    table["as_of"] = datetime.now(UTC).date().isoformat()
+    cloud = FakeCloud(folder / "cloud", mode="manual")
+    lifecycle = Lifecycle(config, Ledger(folder / "state"), table, cloud)
+    request = build_request(config, Path(sys.argv[5]), inputs=[], timeout="20s", cpu=1,
+                            memory="2Gi", tasks=1, key="same")
+    print(json.dumps(report(lifecycle.submit(request, folder / "out"))))
+"""
+
+
+def shown(code: Path, what: str, folder: Path, *more: str) -> dict[str, Any]:
+    folder.mkdir()
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", CODE, str(code), what, str(folder), *more],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(folder), "BLUEBOX_STATE": str(folder / "s")},
+    )
+    assert done.returncode == 0, done.stderr
+    value: dict[str, Any] = json.loads(done.stdout)
+    return value
+
+
+def leaves(value: Any, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
+    """Every field, by its path; a list of objects by its first item."""
+    if isinstance(value, dict) and value:
+        found: dict[tuple[str, ...], Any] = {}
+        for key, item in value.items():
+            found |= leaves(item, (*path, key))
+        return found
+    if isinstance(value, list) and value and isinstance(value[0], dict):
+        return leaves(value[0], (*path, "[0]"))
+    return {path: value}
+
+
+def current() -> Path:
+    import blueboxctl
+
+    return Path(blueboxctl.__file__).parents[1]
+
+
+def test_the_dry_run_json_of_v020_is_all_still_there(v020: Path, tmp_path: Path) -> None:
+    old = shown(v020, "dry-run", tmp_path / "old")
+    new = shown(current(), "dry-run", tmp_path / "new")
+    assert set(new) - set(old) == {"access", "labels"}
+    old_fields, new_fields = leaves(old), leaves(new)
+    assert {path: new_fields.get(path) for path in old_fields} == old_fields
+
+
+def test_the_run_report_of_v020_is_all_still_there(v020: Path, tmp_path: Path) -> None:
+    """The four exact key checks of v0.2.0's own tests saw this one addition: `access`."""
+    script = tmp_path / "task.py"
+    script.write_text("print('hello')\n")
+    more = (json.dumps(RAW_CONFIG), str(script))
+    old = shown(v020, "report", tmp_path / "old", *more)
+    new = shown(current(), "report", tmp_path / "new", *more)
+    assert set(new) - set(old) == {"access"}
+    assert new["access"] == {"network": "none", "secrets": []}
+    old_fields, new_fields = leaves(old), leaves(new)
+    assert set(old_fields) <= set(new_fields)
+    for path in old_fields:  # all but the clock's own times are the same
+        if path[0] != "timings":
+            assert new_fields[path] == old_fields[path], path
