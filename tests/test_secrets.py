@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import stat
 from collections.abc import Iterator
 from dataclasses import replace
@@ -399,6 +400,7 @@ def test_the_run_records_who_could_read_the_secret_never_the_value(box: Box) -> 
         },
         "handoff_removed": True,
         "handoff_left_after_run": 0,
+        "private_removed": True,  # after the script
         "processes": record["processes"],
         "process_uids": record["process_uids"],
     }
@@ -462,6 +464,93 @@ def test_a_shared_copy_that_cannot_be_removed_stops_the_script(box: Box) -> None
     )
     assert b"read" not in box.log
     assert result["secret_delivery"]["handoff_left_after_run"] == 1
+    assert SENTINEL not in json.dumps(result)
+    assert private_copies(box) == [], "the copy it had made is removed again"
+    assert not handoff(box).exists(), "the runner removes the hand-off folder anyway"
+
+
+def private_copies(box: Box) -> list[Path]:
+    """The script user's private folders left in the sandbox's /tmp (the simulator keeps it)."""
+    scratch = box.root / f"box-{box.starts}" / "tmp"
+    return sorted(scratch.glob(f"{runner.PRIVATE_PREFIX}*"))
+
+
+def handoff(box: Box) -> Path:
+    return box.root / f"box-{box.starts}" / runner.WORK_VOLUME / runner.HANDOFF
+
+
+def test_the_private_copy_is_removed_after_the_script(box: Box) -> None:
+    """The modes keep other users out while the script runs; afterwards nothing is kept."""
+    mount(box, {"api": SENTINEL.encode()})
+    result = box.run(READER, secrets=["api"])
+    assert result["status"] == "succeeded", result
+    assert result["secret_delivery"]["private_removed"] is True
+    assert private_copies(box) == []
+    assert not handoff(box).exists()
+
+
+def test_the_private_copy_is_removed_after_a_timeout(box: Box) -> None:
+    mount(box, {"api": SENTINEL.encode()})
+    result = box.run(READER + "\nimport time\ntime.sleep(60)", secrets=["api"], timeout_s=1)
+    assert result["status"] == "timed_out", result
+    assert result["secret_delivery"]["private_removed"] is True
+    assert private_copies(box) == []
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        # A second name would keep the value readable to any user after the move.
+        ("handoff_linked", "the secrets could not be moved to the script user's own folder"),
+        # A link in place of the copy is not followed.
+        ("handoff_symlink", "the secret files cannot be read in the sandbox"),
+    ],
+)
+def test_an_odd_hand_off_copy_stops_the_script(box: Box, fault: str, reason: str) -> None:
+    mount(box, {"api": SENTINEL.encode()})
+    result = box.run(READER, {"FAKE_SANDBOX_FAULT": fault}, secrets=["api"])
+    assert (result["status"], result["reason"]) == ("sandbox_failed", reason)
+    assert b"read" not in box.log, "the script never started"
+    assert result["files"] == [], "nothing was collected"
+    assert private_copies(box) == []
+    assert not handoff(box).exists()
+    assert SENTINEL not in json.dumps(result)
+
+
+def test_the_hand_off_copy_is_removed_when_the_sandbox_never_starts(box: Box) -> None:
+    mount(box, {"api": SENTINEL.encode()})
+    result = box.run(READER, {"FAKE_SANDBOX_FAULT": "run_fails"}, secrets=["api"])
+    assert (result["status"], result["reason"]) == ("sandbox_failed", "the sandbox did not start")
+    assert result["secret_delivery"] == {"delivery": "script-user", "handoff_left_after_run": 1}
+    assert not handoff(box).exists()
+
+
+def test_a_refusal_half_way_through_staging_leaves_no_hand_off_copy(box: Box) -> None:
+    mount(box, {"api": SENTINEL.encode()})
+    (box.root / "box-1" / "secrets" / "other").mkdir()  # mounted, but the read fails
+    result = box.run(READER, secrets=["api", "other"])
+    assert (result["status"], result["reason"]) == (
+        "refused",
+        "secret other cannot be read (FileNotFoundError)",
+    )
+    assert result["secret_delivery"]["handoff_left_after_run"] == 1  # api was already copied
+    assert not handoff(box).exists()
+
+
+def test_a_stop_request_still_removes_the_hand_off_folder(box: Box) -> None:
+    """Cancelling deletes the sandbox, and with it its /tmp; the runner removes the rest."""
+    mount(box, {"api": SENTINEL.encode()})
+    box.prepare(READER + "\nimport time\nprint('up', flush=True)\ntime.sleep(60)", secrets=["api"])
+    process = box.start()
+    assert process.stdout is not None
+    lines = [process.stdout.readline() for _ in range(2)]  # "read N bytes", then "up"
+    assert lines[-1] == b"up\n", lines
+    process.send_signal(signal.SIGTERM)
+    process.communicate(timeout=10)
+    result = box.result()
+    assert result["status"] == "stopped"
+    assert result["secret_delivery"]["handoff_left_after_run"] == 0
+    assert not handoff(box).exists()
     assert SENTINEL not in json.dumps(result)
 
 

@@ -15,7 +15,10 @@ starts, the inner part moves each value into a private folder (0700, files 0400)
 user, the one that runs the script, removes the hand-off copy and checks that it is gone.
 With ``--secret-delivery any-sandbox-user`` the copy stays in the read-only input volume,
 readable by every user in the sandbox (0444). Either way the script and everything it
-starts can read the values. The inner part records users, modes and owners, never a value.
+starts can read the values: the modes keep other users out, not the script's own user.
+The inner part records users, modes and owners, never a value. It refuses a hand-off copy
+that is a link or has a second name, removes its private copies after the script or a
+refusal, and the outer part removes the hand-off folder at the end, whatever happened.
 
 The job may add ``--network internet`` to the outer part's command line, if the owner's
 configuration allows it. Then the sandbox may reach the internet, and only the internet
@@ -380,48 +383,91 @@ def user_facts() -> dict[str, Any]:
     return found
 
 
+def read_handoff(source: Path, name: str) -> bytes:
+    """One hand-off copy: a regular file with no other name, read without following a link.
+
+    A second name, a hard link made before this step, would keep the value where any user
+    could read it after the copy is removed; so would a link in its place point elsewhere.
+    """
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise SecretProblem("secrets_unreadable", [name]) from None
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SecretProblem("secrets_handoff_failed", [name])
+        try:
+            value = handle.read(MAX_SECRET_BYTES + 1)
+        except OSError:
+            raise SecretProblem("secrets_unreadable", [name]) from None
+    if len(value) > MAX_SECRET_BYTES:
+        raise SecretProblem("secrets_unreadable", [name])
+    return value
+
+
 def take_secrets(names: list[str]) -> tuple[str, dict[str, Any]]:
     """Move each value into a private folder of this user, the one that runs the script.
 
     The outer part left a copy of each in the work volume's hand-off folder, readable by
     any user, because it cannot know this user. Each copy is removed here, and checked gone,
-    before the script starts. The private folder is on the sandbox's own /tmp.
+    before the script starts. The private folder is on the sandbox's own /tmp, made new
+    (never an existing one) and checked to be this user's, 0700, with files 0400. If any of
+    that fails, the private folder is removed again and the script does not start.
+
+    The modes keep other users of the sandbox out. They do not keep the value from this
+    user: the script and everything it starts run as this user and can read it.
     """
     handoff = Path(INSIDE_WORK) / HANDOFF
+    try:
+        if not stat.S_ISDIR(os.lstat(handoff).st_mode):  # a link in its place is refused
+            raise SecretProblem("secrets_unreadable", ["the hand-off folder"])
+    except OSError:
+        raise SecretProblem("secrets_unreadable", ["the hand-off folder"]) from None
     private = Path(tempfile.mkdtemp(prefix=PRIVATE_PREFIX, dir=SCRATCH))  # 0700
-    files: dict[str, Any] = {}
-    for name in names:
-        if not NAME.fullmatch(name):
-            raise SecretProblem("secrets_unreadable", ["?"])
-        source = handoff / name
-        try:
-            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
-                value = handle.read(MAX_SECRET_BYTES + 1)
-        except OSError:
-            raise SecretProblem("secrets_unreadable", [name]) from None
-        if len(value) > MAX_SECRET_BYTES:
-            raise SecretProblem("secrets_unreadable", [name])
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        try:
-            with os.fdopen(os.open(private / name, flags, 0o400), "wb") as handle:
-                handle.write(value)
-            os.unlink(source)
-        except OSError:
-            raise SecretProblem("secrets_handoff_failed", [name]) from None
-        if os.path.lexists(source):
-            raise SecretProblem("secrets_handoff_failed", [name])
-        files[name] = file_facts(private / name)
-    folder = file_facts(private)
-    record: dict[str, Any] = {"delivery": "script-user", "folder": folder, "files": files}
-    record |= user_facts() | {"handoff_removed": True}
-    wrong = [
-        name
-        for name, facts in files.items()
-        if facts["mode"] != "0400" or facts["uid"] != os.geteuid()
-    ]
-    if wrong or folder["mode"] != "0700" or folder["uid"] != os.geteuid():
-        raise SecretProblem("secrets_handoff_failed", wrong or ["the folder"], record)
+    try:
+        files: dict[str, Any] = {}
+        for name in names:
+            if not NAME.fullmatch(name):
+                raise SecretProblem("secrets_unreadable", ["?"])
+            source = handoff / name
+            value = read_handoff(source, name)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            try:
+                with os.fdopen(os.open(private / name, flags, 0o400), "wb") as handle:
+                    handle.write(value)
+                os.unlink(source)
+            except OSError:
+                raise SecretProblem("secrets_handoff_failed", [name]) from None
+            if os.path.lexists(source):
+                raise SecretProblem("secrets_handoff_failed", [name])
+            files[name] = file_facts(private / name)
+        folder = file_facts(private)
+        record: dict[str, Any] = {"delivery": "script-user", "folder": folder, "files": files}
+        record |= user_facts() | {"handoff_removed": True}
+        wrong = [
+            name
+            for name, facts in files.items()
+            if facts["mode"] != "0400" or facts["uid"] != os.geteuid()
+        ]
+        if wrong or folder["mode"] != "0700" or folder["uid"] != os.geteuid():
+            raise SecretProblem("secrets_handoff_failed", wrong or ["the folder"], record)
+    except BaseException as problem:
+        shutil.rmtree(private, ignore_errors=True)  # no private copy outlives a refusal
+        if isinstance(problem, SecretProblem) and problem.record is not None:
+            problem.record["private_removed"] = not os.path.lexists(private)
+        raise
     return str(private), record
+
+
+def drop_private(folder: str, record: dict[str, Any]) -> None:
+    """After the script: remove the private copies, and record whether they are gone.
+
+    The sandbox's /tmp ends with the sandbox anyway; this does not wait for that. The script
+    could have moved or replaced the folder: then what is left is recorded, not hidden.
+    """
+    shutil.rmtree(folder, ignore_errors=True)
+    record["private_removed"] = not os.path.lexists(folder)
 
 
 def shared_secrets(names: list[str]) -> tuple[str, dict[str, Any]]:
@@ -450,8 +496,8 @@ def inside() -> int:
         return 1
     names = task.get("secrets", [])
     folder = None
+    delivery = task.get("secret_delivery", "script-user")
     if names:
-        delivery = task.get("secret_delivery", "script-user")
         try:
             folder, facts["secret_delivery"] = (
                 take_secrets(names) if delivery == "script-user" else shared_secrets(names)
@@ -494,6 +540,8 @@ def inside() -> int:
     # Also ends background processes the script left in its group.
     kill_group(process, signal.SIGKILL)
     code = process.wait()
+    if folder is not None and delivery == "script-user":
+        drop_private(folder, facts["secret_delivery"])
     write_status(
         {
             "stage": "finished",
@@ -565,6 +613,13 @@ def clean_facts(claim: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(name, str) and NAME.fullmatch(name)
             },
             "handoff_removed": record.get("handoff_removed") is True,
+            # Only by default ("script-user"): whether the private copies were removed after
+            # the script, or after a refusal. None if nothing was said.
+            "private_removed": (
+                record["private_removed"]
+                if isinstance(record.get("private_removed"), bool)
+                else None
+            ),
             "processes": _id(record.get("processes")),
             "process_uids": [_id(item) for item in uids[:50]] if isinstance(uids, list) else None,
         } | {key: _id(record.get(key)) for key in ("uid", "gid", "euid", "egid")}
@@ -775,7 +830,11 @@ class Runner:
         folder.chmod(0o555 if shared else 0o777)
 
     def handoff_left(self) -> None:
-        """After the sandbox has ended: what the hand-off folder still holds, then remove it."""
+        """At the end, whatever happened: what the hand-off folder still holds, then remove it.
+
+        Also when the sandbox never started, or the run was refused half-way through
+        staging. The volume is in memory and ends with the task; this does not wait for that.
+        """
         handoff = Path(HOST_WORK) / HANDOFF
         if not handoff.is_dir() or handoff.is_symlink():
             return
@@ -784,6 +843,8 @@ class Runner:
             # Seen by this part itself, even if the inner part recorded nothing.
             record = self.result.setdefault("secret_delivery", {"delivery": self.delivery})
             record["handoff_left_after_run"] = left
+        with contextlib.suppress(OSError):
+            handoff.chmod(0o700)  # in case the sandbox's part took its write permission
         shutil.rmtree(handoff, ignore_errors=True)
 
     def execute(self) -> None:
@@ -801,10 +862,7 @@ class Runner:
         began = time.monotonic()
         sandbox.delete()  # only after this are the output files safe to read
         timings["delete_ms"] = round((time.monotonic() - began) * 1000)
-        try:
-            self.settle(status, read_status(work))
-        finally:
-            self.handoff_left()
+        self.settle(status, read_status(work))
 
     def watch(self, process: subprocess.Popen[bytes], work: Path) -> str | None:
         """Why the runner ended the script, or None if the command ended by itself."""
@@ -914,6 +972,8 @@ class Runner:
             ran = self.result["script_ms"] is not None
             self.result["status"] = "output_rejected" if ran else "refused"
             self.result["reason"] = str(error)
+        finally:
+            self.handoff_left()
         self.result["runner_ms"] = round((time.monotonic() - self.began) * 1000)
         write_json(result_path, self.result)
         print(f"[runner] {self.result['status']}", flush=True)

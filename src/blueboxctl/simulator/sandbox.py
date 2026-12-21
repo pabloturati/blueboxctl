@@ -220,6 +220,15 @@ def inside(mounts: dict[str, str]) -> int:
             path.chmod(0)
     if fault == "handoff_stuck":  # as if the sandbox's user could not remove the shared copy
         Path(mounts[INSIDE_WORK], runner.HANDOFF).chmod(0o555)
+    if fault == "handoff_linked":  # as if something had given a hand-off copy a second name
+        for path in Path(mounts[INSIDE_WORK], runner.HANDOFF).glob("*"):
+            os.link(path, Path(mounts[INSIDE_WORK], f"kept-{path.name}"))
+    if fault == "handoff_symlink":  # as if a hand-off copy had been swapped for a link
+        for path in Path(mounts[INSIDE_WORK], runner.HANDOFF).glob("*"):
+            decoy = Path(mounts[INSIDE_WORK], f"decoy-{path.name}")
+            decoy.write_bytes(b"not the value")
+            path.unlink()
+            path.symlink_to(decoy)
     if fault == "killed_inside":
         real = runner.write_status
 
