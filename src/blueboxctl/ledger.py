@@ -852,7 +852,7 @@ class Ledger:
         return self.get(seen.run_id)
 
     def reopen(self, run_id: str, prepare: Callable[[Record], dict[str, Any] | None]) -> Record:
-        """Put a run that is being cleaned up back to ``pending``, so that it holds a slot again.
+        """Put a held run, or one being cleaned up, back to ``pending``: it holds a slot again.
 
         ``prepare`` is given the record as it is now, inside the write lock, and returns its
         new data, or None to leave it. So a field that another command wrote a moment ago,
@@ -862,7 +862,7 @@ class Ledger:
         """
         with self._write() as db:
             record = self.get(run_id)
-            if record.state in ("cleaning", "cleanup_failed"):
+            if record.state in ("held", "cleaning", "cleanup_failed"):
                 data = prepare(record)
                 if data is not None:
                     db.execute(

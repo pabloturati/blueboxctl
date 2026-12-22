@@ -187,6 +187,16 @@ def _may_compute(job: JobView, execution: ExecutionView | None) -> bool:
     return execution.active if execution else job.launch_error is None
 
 
+# A held run, or one being cleaned up, whose end was never seen: looked at again, and followed
+# again if its job is listed with an execution that may still compute (Lifecycle._reopen).
+_REOPENABLE = ("held", "cleaning", "cleanup_failed")
+_REOPEN_DROPS = ("start_refused", "provider_status_missing")
+
+
+def _reopenable(record: Record) -> bool:
+    return outlived(record) or (record.state in _REOPENABLE and may_compute(record))
+
+
 def _failed_cleanup(error: BlueBoxError) -> dict[str, str]:
     return {"status": "failed", "reason": error.code, "message": error.message}
 
@@ -835,7 +845,7 @@ class Lifecycle:
         if record.state in ("submitting", "submit_unknown"):
             with self.ledger.run_lock(run_id):
                 record = self._settle_submission(self.ledger.get(run_id))
-        if outlived(record):
+        if _reopenable(record):
             with self.ledger.run_lock(run_id):
                 record = self._reopen(self.ledger.get(run_id))
         # A run recorded as never started had its job seen gone first (_withdraw): there is
@@ -1210,28 +1220,42 @@ class Lifecycle:
         return self.finish(run_id)
 
     def _reopen(self, record: Record) -> Record:
-        """Undo a never-started record that its job outlived. Needs the run's lock.
+        """Follow again a run whose execution is there after all. Needs the run's lock.
 
-        An earlier development version could record a run as never started after a single
-        "not found" for its job, while the job still existed; its cleanup then found the
-        execution still there, and the run stopped holding its slot. Such a run takes its slot
-        back and is followed again as a submitted run: `cancel` settles it on fresh evidence,
-        as for any run that the provider never started, and a job that is really gone is
-        handled as any lost job. The reservation never changed. Nothing is deleted here.
+        Two cases. An earlier development version could record a run as never started after a
+        single "not found" for its job, while the job still existed; its cleanup then found the
+        execution still there ("outlived"). And a run that is held or being cleaned up, whose
+        end was never seen, can find its job listed again with an execution that may still
+        compute: the "not found" answers were wrong, or the cleanup met it active. Either run
+        takes its slot back and is followed again as a submitted run: `cancel` stops it, or
+        settles it on fresh evidence if the provider never started it, and a job that is
+        really gone is handled as any lost job. The reservation never changed. Nothing is
+        deleted here.
         """
-        if not outlived(record):
+        if not _reopenable(record):
             return record
-        self.progress("this run was recorded as never started, but its job was still there")
+        if outlived(record):
+            self.progress("this run was recorded as never started, but its job was still there")
+        else:
+            job = self._find_owned_job(record)
+            if job is None:
+                return record
+            execution = self._read(
+                self.provider.get_execution, job.name, execution_name(record.run_id)
+            )
+            if not _may_compute(job, execution):
+                return record
+            self.progress("this run's job is listed again, and its execution was not seen to end")
 
         def reopened(current: Record) -> dict[str, Any] | None:
             # Decided again on the record as it is inside the write: a field that `cancel`
             # wrote without the lock a moment ago is kept, and does not stop the reopening.
-            if not outlived(current):
+            if not _reopenable(current):
                 return None
             stale = ("workload", "outputs", "cleanup")
             data = {key: value for key, value in current.data.items() if key not in stale}
             data["warnings"] = [
-                item for item in data.get("warnings", []) if item != "start_refused"
+                item for item in data.get("warnings", []) if item not in _REOPEN_DROPS
             ]
             return data
 
