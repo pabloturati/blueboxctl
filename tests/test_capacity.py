@@ -22,7 +22,7 @@ from test_secrets import SECRETS, config_text
 from test_settlement_matrix import Killed, outlived_run, settled_once
 
 from blueboxctl import runner
-from blueboxctl.errors import PolicyRefused, StartRefused
+from blueboxctl.errors import PolicyRefused, StartRefused, StateRefused, Uncertain
 from blueboxctl.ledger import Ledger, Record, read_only
 from blueboxctl.lifecycle import Lifecycle, exit_code, report
 from blueboxctl.provider import job_name
@@ -225,6 +225,46 @@ def test_the_operator_can_settle_a_held_run_whose_end_was_not_seen(bench: Bench)
     assert record.reserved_usd == reserved, "the reservation stays"
     assert holding(bench) == 0
     assert not refused_for_capacity(bench, "k3")
+
+
+# --- weak evidence never counts a run out ------------------------------------------------------
+
+
+def test_a_refused_cancel_of_a_started_run_keeps_its_place(bench: Bench) -> None:
+    """FailedPrecondition alone is not evidence that nothing ran."""
+    bench.policy(max_active_runs=1)
+    bench.cloud.mode = "manual"
+    run_id = bench.lifecycle().submit(bench.request(), bench.out()).run_id
+    bench.cloud.set_execution(job_name(run_id), state="running", started=bench.clock.now())
+    bench.cloud.fail("cancel_execution", StateRefused("provider_rejected", "FailedPrecondition"))
+    after_the_start_window(bench, run_id)
+    with pytest.raises(StateRefused):
+        bench.lifecycle().cancel(run_id)
+    record = record_of(bench, run_id)
+    assert compute_state(record) == "may_be_active"
+    assert holds_slot(record, bench.clock.now())
+    assert refused_for_capacity(bench, "k2")
+    assert bench.cloud.count("delete_job") == 0
+
+
+def test_a_watch_that_reaches_its_limit_keeps_the_place(bench: Bench) -> None:
+    """Giving up the watch is not evidence that the run ended."""
+    bench.policy(max_active_runs=1)
+    bench.cloud.mode = "manual"
+    run_id = bench.lifecycle().submit(bench.request(), bench.out()).run_id
+    bench.cloud.set_execution(job_name(run_id), state="running", started=bench.clock.now())
+    limit = watch_limit(record_of(bench, run_id))
+    assert limit is not None
+    bench.clock.time = limit + 1
+    with pytest.raises(Uncertain) as caught:
+        bench.lifecycle().finish(run_id)
+    assert caught.value.code == "watch_limit"
+    record = record_of(bench, run_id)
+    assert (record.state, compute_state(record), phase(record)) == (
+        "running", "may_be_active", "active",
+    )  # fmt: skip
+    assert holds_slot(record, bench.clock.now() + 10**6), "a slot state never times out"
+    assert refused_for_capacity(bench, "k2")
 
 
 # --- a run that comes back (E-1) ----------------------------------------------------------------
