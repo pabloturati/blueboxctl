@@ -88,7 +88,7 @@ Added 2026-12-20 for the configuration's `[workload]` table. **When this table w
 
 ### Further unknowns for the first live check (P1 to P8)
 
-Proposed in an independent review of these settings, 2026-12-20. All **unverified**. Like the rows above, each needs a paid run that the owner approves. Record lengths, hashes, modes, user IDs and error kinds only, never a value.
+Added on 2026-12-20, after a second check of these settings. All **unverified**. Like the rows above, each needs a paid run that the owner approves. Record lengths, hashes, modes, user IDs and error kinds only, never a value.
 
 | # | Unknown | What the tool does now | Smallest live check | If wrong |
 | --- | --- | --- | --- | --- |

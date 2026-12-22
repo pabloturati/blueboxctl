@@ -339,7 +339,7 @@ def leave_a_hot_journal(path: Path) -> None:
 def test_an_interrupted_write_is_never_read_as_an_empty_budget(
     terminal: Terminal, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The reviewer's case: 3 active runs, $0.90 reserved, and a hot journal."""
+    """Regression: 3 active runs, $0.90 reserved, and a hot journal."""
     ledger_with_runs(state())
     terminal.bench.clock.time = 0
     leave_a_hot_journal(state() / "ledger.db")
@@ -376,7 +376,7 @@ def test_strict_state_refuses_a_relative_state_folder(
 
 
 def test_strict_state_never_uses_the_per_user_default(user: User) -> None:
-    """The reviewer's case: `init` without BLUEBOX_STATE made a ledger in the home folder."""
+    """Regression: `init` without BLUEBOX_STATE made a ledger in the home folder."""
     config = user.work / "c.toml"
     lines = [f"{k} = {json.dumps(v)}" for k, v in RAW_CONFIG.items()]
     config.write_text("strict_state = true\n" + "\n".join(lines))
@@ -473,7 +473,7 @@ def test_init_never_makes_a_ledger_over_an_existing_one(terminal: Terminal) -> N
 def test_init_refuses_any_remnant_of_a_ledger(
     terminal: Terminal, monkeypatch: pytest.MonkeyPatch, left: str
 ) -> None:
-    """The reviewer's case: a 0-byte ledger.db that `init` then adopted as new."""
+    """Regression: a 0-byte ledger.db that `init` then adopted as new."""
     monkeypatch.setenv("BLUEBOX_STRICT_STATE", "1")
     state().mkdir()
     if left == "locks":

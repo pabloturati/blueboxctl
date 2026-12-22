@@ -115,7 +115,7 @@ def test_switching_the_configuration_on_a_pinned_ledger_is_refused(
     expected: str,
     how: str,
 ) -> None:
-    """The reviewer's case: `plan --config net.toml` was accepted with the network open."""
+    """Regression: `plan --config net.toml` was accepted with the network open."""
     assert terminal.json(*PIN)[0] == 0
     other = variant(terminal, name, text, **changes)
     if how == "option":
