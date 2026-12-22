@@ -688,7 +688,9 @@ def test_cli_discard_outputs_cleans_up_a_run_interrupted_after_its_never_started
     after_the_start_window(terminal.bench, run_id)
     real = Lifecycle._clean
 
-    def killed(self: Lifecycle, record: Record, *, discard: bool = False) -> Record:
+    def killed(
+        self: Lifecycle, record: Record, *, discard: bool = False, job_deleted: bool = False
+    ) -> Record:
         raise Killed
 
     monkeypatch.setattr(Lifecycle, "_clean", killed)
@@ -723,10 +725,10 @@ def test_cli_job_not_seen_keeps_the_place_and_says_to_cancel_again(
             return None
         return found
 
-    def delete(self: Lifecycle, record: Record, *, unstarted: bool = False) -> None:
+    def delete(self: Lifecycle, record: Record, *, unstarted: bool = False) -> bool:
         if unstarted:
             armed.append(1)
-        real_delete(self, record, unstarted=unstarted)
+        return real_delete(self, record, unstarted=unstarted)
 
     monkeypatch.setattr(cloud, "get_job", get)
     monkeypatch.setattr(Lifecycle, "_delete_job", delete)
