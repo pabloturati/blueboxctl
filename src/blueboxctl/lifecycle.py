@@ -197,6 +197,18 @@ def _reopenable(record: Record) -> bool:
     return outlived(record) or (record.state in _REOPENABLE and may_compute(record))
 
 
+def _runner_left(run_id: str, items: list[ObjectView]) -> list[str]:
+    """What a runner wrote in the run's output folder: any file but the folder's own marks."""
+    outputs = run_prefix(run_id) + "out/"
+    return [
+        item.name.removeprefix(outputs)
+        for item in items
+        if item.name.startswith(outputs)
+        and item.name != f"{outputs}.keep"
+        and not item.name.endswith("/")
+    ]
+
+
 def _failed_cleanup(error: BlueBoxError) -> dict[str, str]:
     return {"status": "failed", "reason": error.code, "message": error.message}
 
@@ -1184,14 +1196,7 @@ class Lifecycle:
                     raise self._start_refused(
                         record, execution, cancel_refused=refused.cancel_refused
                     )
-                outputs = run_prefix(run_id) + "out/"
-                left = [
-                    item.name.removeprefix(outputs)
-                    for item in self._owned_files(record)
-                    if item.name.startswith(outputs)
-                    and item.name != f"{outputs}.keep"
-                    and not item.name.endswith("/")
-                ]
+                left = _runner_left(run_id, self._owned_files(record))
                 if left:
                     raise Uncertain(
                         "runner_started",
@@ -1303,13 +1308,7 @@ class Lifecycle:
             if job is None and not files and not cleanup_failed(record):
                 return record
             self.progress("something is left of this finished run")
-            outputs = run_prefix(record.run_id) + "out/"
-            produced = any(
-                item.name.startswith(outputs)
-                and item.name != f"{outputs}.keep"
-                and not item.name.endswith("/")
-                for item in files
-            )
+            produced = bool(_runner_left(record.run_id, files))
             if job is None and record.state == "voided" and not produced:
                 # Uploads of a run that never became a job. Its key stays free.
                 self._delete_files(record)
@@ -1390,7 +1389,9 @@ class Lifecycle:
                 self.ledger.update(record.run_id, "pending", expected="submit_unknown")
             else:
                 loaded, problems = self._load_results(record)
-                if (loaded or problems) and not discard:
+                # A start mark is no result, but proof that a runner started: not "never".
+                left = _runner_left(record.run_id, self._owned_files(record))
+                if (loaded or problems or left) and not discard:
                     raise Uncertain(
                         "job_missing_with_results",
                         "results or outputs exist but the job is gone; to delete them, use "
