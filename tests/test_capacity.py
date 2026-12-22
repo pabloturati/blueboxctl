@@ -17,20 +17,27 @@ from typing import Any
 import pytest
 from conftest import Bench
 from test_cli import Terminal
-from test_never_started import after_the_start_window, ledger_of, record_of
+from test_never_started import after_the_start_window, ledger_of, record_of, unstartable
 from test_secrets import SECRETS, config_text
 from test_settlement_matrix import Killed, outlived_run, settled_once
 
 from blueboxctl import runner
-from blueboxctl.errors import PolicyRefused, StartRefused, StateRefused, Uncertain
+from blueboxctl.errors import (
+    PolicyRefused,
+    ProviderAmbiguous,
+    StartRefused,
+    StateRefused,
+    Uncertain,
+)
 from blueboxctl.ledger import Ledger, Record, read_only
-from blueboxctl.lifecycle import Lifecycle, exit_code, report
-from blueboxctl.provider import job_name
+from blueboxctl.lifecycle import Lifecycle, exit_code, next_command, report
+from blueboxctl.provider import job_name, run_prefix
 from blueboxctl.runstate import (
     DONE_STATES,
     SLOT_STATES,
     compute_state,
     holds_slot,
+    holds_slot_until,
     phase,
     settle_after,
     watch_limit,
@@ -76,7 +83,7 @@ def lost_job(bench: Bench, key: str = "k1") -> str:
     return run_id
 
 
-# --- the rule, from the record alone ---------------------------------------------------------
+# --- the rule, from the record alone -------------------------------------------------------------
 
 
 def record(state: str, **data: Any) -> Record:
@@ -98,14 +105,31 @@ def test_every_slot_state_holds_a_place_at_any_time(state: str) -> None:
     assert holds_slot(record(state), 10.0**12)
 
 
-@pytest.mark.parametrize("state", DONE_STATES)
-def test_a_finished_run_never_holds_a_place(state: str) -> None:
-    unknown = record(state, warnings=["provider_status_missing"], observed={"provider_state": "x"})
-    assert compute_state(unknown) == "unknown"
-    assert not holds_slot(unknown, 0.0), "settled by a command: the job was seen gone"
-
-
 LOST = {"warnings": ["provider_status_missing"], "observed": {"provider_state": "running"}}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        LOST,  # held after its job was reported missing, then discarded by the operator
+        {"workload": {"category": "never_confirmed"}},  # a submission nobody could find
+    ],
+)
+def test_a_closed_run_whose_end_was_never_seen_holds_its_place_until_the_limit(
+    data: dict[str, Any],
+) -> None:
+    closed = record("closed", **data)
+    assert compute_state(closed) == "unknown"
+    assert holds_slot(closed, LIMIT), "closing it is no evidence that nothing runs"
+    assert holds_slot_until(closed, LIMIT) == "1970-01-01T00:19:50+00:00"
+    assert not holds_slot(closed, LIMIT + 1)
+    assert holds_slot_until(closed, LIMIT + 1) is None
+
+
+@pytest.mark.parametrize("state", DONE_STATES)
+def test_a_finished_run_seen_to_end_or_never_sent_holds_no_place(state: str) -> None:
+    for data in ({}, {"observed": {"provider_state": "succeeded"}}):
+        assert not holds_slot(record(state, **data), 0.0)
 
 
 @pytest.mark.parametrize(
@@ -114,9 +138,8 @@ LOST = {"warnings": ["provider_status_missing"], "observed": {"provider_state": 
         ("held", LOST, LIMIT),  # the job stopped being listed while it ran
         ("collected", {"observed": {"provider_state": "running"}}, LIMIT),
         ("cleanup_failed", {"cleanup": {"status": "failed", "reason": "leftovers_found"}}, LIMIT),
-        ("cleanup_failed", {"cleanup": {"status": "failed", "reason": "still_active"}}, LIMIT),
     ],
-    ids=["held_lost_job", "collected_seen_active", "leftovers_found", "still_active"],
+    ids=["held_lost_job", "collected_seen_active", "leftovers_found"],
 )
 def test_a_run_whose_end_was_never_seen_holds_its_place_until_the_providers_limit(
     state: str, data: dict[str, Any], until: float
@@ -124,6 +147,7 @@ def test_a_run_whose_end_was_never_seen_holds_its_place_until_the_providers_limi
     unresolved = record(state, **data)
     assert compute_state(unresolved) in ("unknown", "may_be_active")
     assert holds_slot(unresolved, until), "up to and including the limit"
+    assert holds_slot_until(unresolved, until) == "1970-01-01T00:19:50+00:00"
     assert not holds_slot(unresolved, until + 1)
 
 
@@ -132,14 +156,28 @@ def test_a_run_whose_record_has_no_limit_holds_its_place() -> None:
     assert holds_slot(bare, 10.0**12)
 
 
-def test_an_outlived_never_started_record_holds_its_place_until_settled() -> None:
-    outlived = record(
-        "cleanup_failed",
-        workload={"category": "start_refused"},
-        cleanup={"status": "failed", "reason": "still_active"},
+@pytest.mark.parametrize("state", ["cleaning", "cleanup_failed"])
+@pytest.mark.parametrize("withdrawn", [True, False], ids=["outlived", "ordinary"])
+def test_a_run_whose_cleanup_met_its_execution_active_holds_its_place_until_settled(
+    state: str, withdrawn: bool
+) -> None:
+    """Seen active after it was thought finished; one never started may never end."""
+    category = {"workload": {"category": "start_refused"}} if withdrawn else {}
+    found = record(state, cleanup={"status": "failed", "reason": "still_active"}, **category)
+    assert holds_slot(found, 10.0**12)
+    assert holds_slot_until(found, 10.0**12) is None
+    assert phase(found) == (
+        "start_refused"
+        if withdrawn
+        else "cleanup_failed"
+        if state == "cleanup_failed"
+        else "cleaning"
     )
-    assert holds_slot(outlived, 10.0**12), "the provider may never end such an execution"
-    assert phase(outlived) == "start_refused"
+
+
+@pytest.mark.parametrize("state", SLOT_STATES)
+def test_a_slot_state_has_no_release_time(state: str) -> None:
+    assert holds_slot_until(record(state), 0.0) is None
 
 
 @pytest.mark.parametrize(
@@ -189,7 +227,7 @@ def test_settle_after_is_the_end_of_the_start_window() -> None:
     assert settle_after(record("pending", **since)) == "1970-01-01T00:16:40+00:00"
 
 
-# --- a job that stopped being listed (P14) ------------------------------------------------------
+# --- a job reported missing ----------------------------------------------------------------------
 
 
 def test_a_held_run_whose_end_was_not_seen_blocks_new_runs_until_its_limit(bench: Bench) -> None:
@@ -214,20 +252,164 @@ def test_a_held_run_whose_end_was_not_seen_blocks_new_runs_until_its_limit(bench
     assert ledger_of(bench).reserved_today(bench.clock.now()) >= reserved, "nothing released"
 
 
-def test_the_operator_can_settle_a_held_run_whose_end_was_not_seen(bench: Bench) -> None:
-    """The way out before the limit: an explicit `reconcile --discard-outputs`."""
+def test_discarding_a_held_run_whose_end_was_not_seen_keeps_its_place_until_the_limit(
+    bench: Bench,
+) -> None:
+    """The operator may clean up the outputs at once; the place is not freed early by that."""
     bench.policy(max_active_runs=1)
     run_id = lost_job(bench)
     reserved = record_of(bench, run_id).reserved_usd
+    held = record_of(bench, run_id)
+    assert next_command(held) == f"blueboxctl fetch {run_id}", "never a discard on its own"
     assert refused_for_capacity(bench, "k2")
     record = bench.lifecycle().reconcile(run_id, discard=True)
     assert (record.state, exit_code(record), compute_state(record)) == ("closed", 20, "unknown")
     assert record.reserved_usd == reserved, "the reservation stays"
+    assert holding(bench) == budget_count(bench) == 1
+    assert refused_for_capacity(bench, "k3")
+    limit = watch_limit(record)
+    assert limit is not None
+    assert report(record, now=bench.clock.now())["holds_slot_until"] is not None
+    bench.clock.time = limit + 1
     assert holding(bench) == 0
-    assert not refused_for_capacity(bench, "k3")
+    assert not refused_for_capacity(bench, "k4")
 
 
-# --- weak evidence never counts a run out ------------------------------------------------------
+def missing_for(bench: Bench, calls: int) -> None:
+    """The job is reported "not found" for the next ``calls`` lookups, then listed again."""
+    real = bench.cloud.get_job
+    left = [calls]
+
+    def get(name: str) -> Any:
+        found = real(name)
+        if left[0] > 0:
+            left[0] -= 1
+            return None
+        return found
+
+    bench.cloud.get_job = get  # type: ignore[method-assign]
+
+
+def test_a_held_run_whose_job_is_listed_again_and_never_started_is_settled_by_cancel(
+    bench: Bench,
+) -> None:
+    """Five wrong "not found" answers hold a never-started run; once its job is listed again,
+    `cancel` follows it as submitted and settles it on fresh evidence. No circle."""
+    run_id = unstartable(bench)
+    bench.policy(max_active_runs=1)
+    reserved = record_of(bench, run_id).reserved_usd
+    bench.lifecycle().refresh(record_of(bench, run_id))  # seen: it cannot start
+    missing_for(bench, 5)
+    held = bench.lifecycle().finish(run_id)
+    assert (held.state, compute_state(held)) == ("held", "unknown")
+    assert holding(bench) == 1
+    after_the_start_window(bench, run_id)
+    record = bench.lifecycle().cancel(run_id)
+    assert (record.state, record.data["workload"]["category"]) == ("closed", "start_refused")
+    assert bench.cloud.count("delete_job") == 1
+    assert record.reserved_usd == reserved
+    assert holding(bench) == 0
+
+
+def test_a_held_run_whose_job_is_listed_again_is_followed_to_its_end(bench: Bench) -> None:
+    """The "not found" answers were wrong: `fetch` finds the job again, follows the run as
+    submitted, sees its end, and only then does it stop counting."""
+    bench.policy(max_active_runs=1)
+    bench.cloud.mode = "manual"
+    run_id = bench.lifecycle().submit(bench.request(), bench.out()).run_id
+    bench.cloud.set_execution(job_name(run_id), state="running", started=bench.clock.now())
+    missing_for(bench, 5)
+    held = bench.lifecycle().finish(run_id)
+    assert (held.state, compute_state(held), holding(bench)) == ("held", "unknown", 1)
+    bench.cloud.set_execution(job_name(run_id), state="failed", completed=bench.clock.now())
+    record = bench.lifecycle().finish(run_id)
+    assert compute_state(record) == "ended"
+    assert "provider_status_missing" not in record.data["warnings"]
+    assert holding(bench) == 0
+
+
+def test_an_unconfirmed_submission_with_a_runners_mark_is_not_closed_on_not_found(
+    bench: Bench,
+) -> None:
+    """After its start window, an unclear submission whose job cannot be found is closed as
+    never confirmed, unless a runner has left anything: then it did start."""
+    bench.policy(max_active_runs=1)
+    bench.cloud.mode = "manual"
+    bench.cloud.fail("create_job", ProviderAmbiguous("timeout", "deadline"), after=True)
+    bench.cloud.get_job = lambda name: None  # type: ignore[method-assign,assignment,return-value]
+    with pytest.raises(Uncertain):
+        bench.lifecycle().submit(bench.request(), bench.out())
+    (unclear,) = ledger_of(bench).all()
+    run_id = unclear.run_id
+    bench.cloud.put(f"{run_prefix(run_id)}out/task-0/started", b'{"attempt": 0}')
+    bench.clock.time = unclear.data["not_after_unix"] + 1
+    with pytest.raises(Uncertain) as caught:
+        bench.lifecycle().reconcile(run_id)
+    assert caught.value.code == "job_missing_with_results"
+    assert record_of(bench, run_id).state == "submit_unknown"
+    assert bench.cloud.list_objects(run_prefix(run_id)), "nothing deleted"
+    assert refused_for_capacity(bench, "k2")
+    # The operator's explicit decision closes it, and it still counts until its limit.
+    closed = bench.lifecycle().reconcile(run_id, discard=True)
+    assert (closed.state, compute_state(closed)) == ("closed", "unknown")
+    assert holding(bench) == 1
+    assert refused_for_capacity(bench, "k3")
+    limit = watch_limit(closed)
+    assert limit is not None
+    bench.clock.time = limit + 1
+    assert holding(bench) == 0
+
+
+def test_an_unconfirmed_submission_closed_after_its_window_counts_until_its_limit(
+    bench: Bench,
+) -> None:
+    bench.cloud.mode = "manual"
+    bench.cloud.fail("create_job", ProviderAmbiguous("timeout", "deadline"))
+    with pytest.raises(Uncertain):
+        bench.lifecycle().submit(bench.request(), bench.out())
+    (unclear,) = ledger_of(bench).all()
+    bench.clock.time = unclear.data["not_after_unix"] + 1
+    closed = bench.lifecycle().reconcile(unclear.run_id)
+    assert (closed.state, closed.data["workload"]["category"]) == ("closed", "never_confirmed")
+    assert holding(bench) == 1, "a late job is not ruled out by one look"
+    limit = watch_limit(closed)
+    assert limit is not None
+    bench.clock.time = limit + 1
+    assert holding(bench) == 0
+
+
+def test_a_cleanup_that_meets_the_execution_active_reopens_the_run_and_keeps_its_place(
+    bench: Bench,
+) -> None:
+    """Not only the never-started case: any run whose cleanup finds its execution active is
+    followed again, and counts until a command settles it."""
+    bench.policy(max_active_runs=1)
+    bench.cloud.mode = "manual"
+    run_id = bench.lifecycle().submit(bench.request(), bench.out()).run_id
+    bench.cloud.set_execution(job_name(run_id), state="running", started=bench.clock.now())
+    ledger = ledger_of(bench)
+    cleanup = {"status": "failed", "reason": "still_active", "message": "x"}
+    ledger.update(run_id, "cleanup_failed", cleanup=cleanup)
+    assert holding(bench) == 1
+    assert refused_for_capacity(bench, "k2")
+    now = bench.clock.time
+    bench.clock.time += 10**7  # long past any time limit: still counted
+    assert holding(bench) == 1
+    bench.clock.time = now
+    bench.cloud.set_execution(job_name(run_id), state="failed", completed=bench.clock.now())
+    with ledger.run_lock(run_id):
+        lifecycle = bench.lifecycle()
+        reopened = lifecycle._reopen(lifecycle.ledger.get(run_id))
+    assert reopened.state == "cleanup_failed", "ended now: nothing to follow, cleanup goes on"
+    bench.cloud.set_execution(job_name(run_id), state="running", completed=None)
+    with ledger.run_lock(run_id):
+        lifecycle = bench.lifecycle()
+        reopened = lifecycle._reopen(lifecycle.ledger.get(run_id))
+    assert (reopened.state, "cleanup" in reopened.data) == ("pending", False)
+    assert holding(bench) == 1
+
+
+# --- weak evidence never counts a run out --------------------------------------------------------
 
 
 def test_a_refused_cancel_of_a_started_run_keeps_its_place(bench: Bench) -> None:
@@ -267,7 +449,7 @@ def test_a_watch_that_reaches_its_limit_keeps_the_place(bench: Bench) -> None:
     assert refused_for_capacity(bench, "k2")
 
 
-# --- a run that comes back (E-1) ----------------------------------------------------------------
+# --- a run that comes back -----------------------------------------------------------------------
 
 
 def test_an_outlived_run_keeps_its_place_so_nothing_new_is_admitted(bench: Bench) -> None:
@@ -324,7 +506,7 @@ def test_a_run_reopened_while_the_places_are_taken_is_counted_and_blocks_new_run
     assert ledger.reserved_today(bench.clock.now()) == total, "nothing added or released"
 
 
-# --- the reopening and an unlocked cancellation (E-2) --------------------------------------------
+# --- the reopening and an unlocked cancellation --------------------------------------------------
 
 
 def test_a_cancellation_written_during_the_reopening_is_kept_and_does_not_stop_it(
@@ -449,7 +631,7 @@ def test_admission_and_reopening_at_the_same_time_never_admit_into_a_taken_place
     assert ledger_of(bench).reserved_today(bench.clock.now()) == reserved
 
 
-# --- a voided attempt is kept when its key is used again (P7) -------------------------------------
+# --- a voided attempt is kept when its key is used again -----------------------------------------
 
 
 def test_a_voided_attempt_is_kept_in_the_record_that_reuses_its_key(bench: Bench) -> None:
@@ -478,7 +660,7 @@ def test_a_voided_attempt_is_kept_in_the_record_that_reuses_its_key(bench: Bench
     assert "previous_voids" not in report(blocker)
 
 
-# --- the command line (E-4) --------------------------------------------------------------------
+# --- the command line ----------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -590,9 +772,17 @@ def test_cli_held_run_whose_end_was_not_seen_says_it_still_counts(
     code, data = plain.json("list")
     (row,) = data["runs"]
     assert (row["run_id"], row["phase"], row["holds_slot"]) == (run_id, "held", True)
+    assert row["holds_slot_until"] is not None
+    code, data = plain.json("fetch", run_id)
+    assert (code, data["next_command"]) == (20, f"blueboxctl fetch {run_id}")
     code, text, _ = plain.call("fetch", run_id)
     assert code == 20
     assert "Slot        still counted among the active runs" in text
+    assert "new runs may be refused until 20" in text
+    code, data = plain.json("reconcile", run_id, "--discard-outputs")
+    assert (code, data["state"], data["holds_slot"]) == (20, "closed", True)
+    code, data = plain.json("list", "--active")
+    assert [row["run_id"] for row in data["runs"]] == [run_id], "closed, yet still counted"
     limit = watch_limit(record_of(bench, run_id))
     assert limit is not None
     bench.clock.time = limit + 1
@@ -600,7 +790,7 @@ def test_cli_held_run_whose_end_was_not_seen_says_it_still_counts(
     assert "Slot        still counted" not in text
 
 
-# --- the simulator's own delete limit stays the simulator's ---------------------------------------
+# --- the simulator's own delete limit stays the simulator's --------------------------------------
 
 
 def test_the_real_runner_keeps_its_own_delete_limit() -> None:

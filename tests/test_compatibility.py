@@ -14,6 +14,7 @@ from typing import Any
 from conftest import RAW_CONFIG
 from google.cloud import run_v2
 
+from blueboxctl import __version__
 from blueboxctl.config import build_request, parse_config
 from blueboxctl.gcp import build_job
 from blueboxctl.provider import JobSpec, job_name, labels
@@ -160,18 +161,23 @@ def test_the_dry_run_json_of_v020_is_all_still_there(v020: Path, tmp_path: Path)
 
 def test_the_run_report_of_v020_is_all_still_there(v020: Path, tmp_path: Path) -> None:
     """The four exact key checks of v0.2.0's own tests saw these additions: `access`, and the
-    derived `phase`, `holds_slot` and `settle_after`."""
+    derived `phase`, `holds_slot`, `holds_slot_until` and `settle_after`."""
     script = tmp_path / "task.py"
     script.write_text("print('hello')\n")
     more = (json.dumps(RAW_CONFIG), str(script))
     old = shown(v020, "report", tmp_path / "old", *more)
     new = shown(current(), "report", tmp_path / "new", *more)
-    assert set(new) - set(old) == {"access", "phase", "holds_slot", "settle_after"}
+    assert set(new) - set(old) == {
+        "access", "phase", "holds_slot", "holds_slot_until", "settle_after",
+    }  # fmt: skip
     assert new["access"] == {"network": "none", "secrets": []}
     # A run just submitted: active, holding its place, nothing to settle.
     assert (new["phase"], new["holds_slot"], new["settle_after"]) == ("active", True, None)
+    assert new["holds_slot_until"] is None, "a slot state has no release time"
     old_fields, new_fields = leaves(old), leaves(new)
     assert set(old_fields) <= set(new_fields)
-    for path in old_fields:  # all but the clock's own times are the same
-        if path[0] != "timings":
+    tool = ("versions", "tool")
+    assert (old_fields[tool], new_fields[tool]) == ("0.2.0", __version__)
+    for path in old_fields:  # all but the clock's own times and the tool's version are the same
+        if path[0] != "timings" and path != tool:
             assert new_fields[path] == old_fields[path], path
