@@ -70,19 +70,24 @@ from .lifecycle import (
     Clock,
     Lifecycle,
     access_warnings,
-    cleanup_failed,
-    compute_state,
     exit_code,
     is_simulated,
     make_run_id,
-    may_compute,
     not_submitted,
-    nothing_sent,
     report,
-    start_refused_since,
 )
 from .owner_setup import setup_text
 from .provider import MAX_LOG_LINES, Provider, execution_name, job_name
+from .runstate import (
+    SLOT_STATES,
+    cleanup_failed,
+    compute_state,
+    holds_slot,
+    may_compute,
+    nothing_sent,
+    phase,
+    start_refused_since,
+)
 
 ProviderFactory = Callable[[Config], Provider]
 # Errors with these exit codes are raised before any create call is sent.
@@ -632,8 +637,8 @@ def _outputs_text(work: dict[str, Any], outputs: dict[str, Any]) -> str:
     return text
 
 
-def _human(record: Record, options: str = "") -> str:
-    data = report(record)
+def _human(record: Record, options: str = "", now: float | None = None) -> str:
+    data = report(record, now=now)
     work, cleanup, observed = data["workload"], data["cleanup"], data["observed"] or {}
     simulated = data["mode"] == "simulated"
     mark = " (simulated)" if simulated else ""
@@ -643,6 +648,11 @@ def _human(record: Record, options: str = "") -> str:
         f"Run         {record.run_id} ({record.state})",
         f"Compute     {_compute_line(record)}",
     ]
+    if data["holds_slot"] and record.state not in SLOT_STATES:
+        lines.append(
+            "Slot        still counted among the active runs: its end was not seen, so new "
+            "runs may be refused until it is settled or its time limit has passed"
+        )
     if line := _access_line(data["access"]):
         lines.append(line)
     if data["estimate"]:
@@ -964,7 +974,8 @@ class App:
         return exit_code(record)
 
     def show_record(self, record: Record) -> None:
-        self.show(report(record, self.config_option), _human(record, self.config_option))
+        now, options = self.clock.now(), self.config_option
+        self.show(report(record, options, now), _human(record, options, now))
 
     def follow(self, lifecycle: Lifecycle, run_id: str, action: Callable[[], Record]) -> int:
         """Finish a run. If that fails part-way, still report the run and what to do next."""
@@ -979,9 +990,10 @@ class App:
             raise error
         message = clean_text(error.message)
         options = self.config_option
-        data = report(record, options) | {"error": {"code": error.code, "message": message}}
+        now = self.clock.now()
+        data = report(record, options, now) | {"error": {"code": error.code, "message": message}}
         problem = _with_options(message, options)
-        text = f"{_human(record, options)}\nProblem     {error.code}: {problem}"
+        text = f"{_human(record, options, now)}\nProblem     {error.code}: {problem}"
         if hint := _hint(error):
             text += f"\n            {_with_options(hint, options)}"
         self.show(data, text)
@@ -1097,10 +1109,13 @@ class App:
         records = self.lifecycle(provider=False).ledger.all()
         if self.options.active:
             records = [record for record in records if not record.done]
+        now = self.clock.now()
         rows = [
             {
                 "run_id": record.run_id,
                 "state": record.state,
+                "phase": phase(record),
+                "holds_slot": holds_slot(record, now),
                 "workload": record.data.get("workload", {}).get("status"),
                 "reserved_usd": str(record.reserved_usd),
                 "created": _utc(record.created_unix),

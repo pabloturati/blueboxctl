@@ -25,10 +25,9 @@ from pathlib import Path
 from typing import Any
 
 from .errors import BlueBoxError, InvalidInput, PolicyRefused, RunNotFound
+from .runstate import DONE_STATES, SLOT_STATES, holds_slot
 
-# States in which compute might exist or still be created.
-SLOT_STATES = ("prepared", "submitting", "submit_unknown", "pending", "running", "cancelling")
-DONE_STATES = ("closed", "voided")
+__all__ = ["DONE_STATES", "SLOT_STATES"]  # with the classes and functions below
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -64,6 +63,15 @@ def _micros(amount: Decimal) -> int:
 
 def utc_day(unix: float) -> str:
     return datetime.fromtimestamp(unix, UTC).date().isoformat()
+
+
+def _holding(db: sqlite3.Connection, now: float) -> int:
+    """How many runs hold a place among the active runs (runstate.holds_slot)."""
+    rows = db.execute(
+        "SELECT run_id, spec_hash, state, created_unix, reserved_micros, data FROM runs "
+        "WHERE state NOT IN ('closed', 'voided')"  # DONE_STATES: they never hold a place
+    ).fetchall()
+    return sum(holds_slot(Ledger._record(row), now) for row in rows)
 
 
 LEDGER_FILE = "ledger.db"
@@ -377,11 +385,7 @@ def read_only(folder: Path, mode: str, now: float) -> Summary | None:
         (micros,) = db.execute(
             "SELECT COALESCE(SUM(reserved_micros), 0) FROM runs WHERE day = ?", (utc_day(now),)
         ).fetchone()
-        marks = ",".join("?" * len(SLOT_STATES))
-        (active,) = db.execute(
-            f"SELECT COUNT(*) FROM runs WHERE state IN ({marks})",  # noqa: S608 - only "?" marks
-            SLOT_STATES,
-        ).fetchone()
+        active = _holding(db, now)
         created = _meta(db, "created_unix")
         count, pin = _pins(db)
         bound = _meta(db, "bound") == "1"
@@ -754,14 +758,14 @@ class Ledger:
                     )
                 return self.get(run_id), False
             self.check_settings(str(data.get("settings_version")))
-            marks = ",".join("?" * len(SLOT_STATES))
-            active = db.execute(
-                f"SELECT COUNT(*) FROM runs WHERE state IN ({marks})",  # noqa: S608 - only "?" marks
-                SLOT_STATES,
-            ).fetchone()[0]
+            # Runs whose compute may still exist count, whatever their state (runstate.py).
+            # A run that came back after it was counted out (reopen, revise) can take the
+            # count above the limit: it is never refused, but nothing new starts until then.
+            active = _holding(db, now)
             if active >= max_active:
                 raise PolicyRefused(
-                    "too_many_active", f"{active} runs are active; the limit is {max_active}"
+                    "too_many_active",
+                    f"{active} runs hold a place among the active runs; the limit is {max_active}",
                 )
             today = self.reserved_today(now)
             if today + amount > max_day:

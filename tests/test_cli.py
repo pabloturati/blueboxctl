@@ -21,11 +21,13 @@ from blueboxctl.simulator.cloud import FakeCloud
 # Every key of a run report, exactly: a new key is a deliberate change to this set. The JSON
 # contract is additive ("fields are added over time, not renamed or removed"), so a key may
 # join but never leave or change its meaning. v0.2.0's own tests held the set without
-# `access`; test_compatibility.py runs v0.2.0 beside this code and allows only that addition.
+# `access`, `phase`, `holds_slot` and `settle_after`; test_compatibility.py runs v0.2.0 beside
+# this code and allows only those additions. `previous_voids` appears only on a run whose key
+# was used again after a voided attempt.
 REPORT_KEYS = {
     "schema_version", "mode", "run_id", "state", "workload", "outputs", "cleanup", "estimate",
     "reserved_usd", "observed", "billed_cost_usd", "billed_cost_reason", "timings", "versions",
-    "warnings", "next_command", "compute_state", "access",
+    "warnings", "next_command", "compute_state", "access", "phase", "holds_slot", "settle_after",
 }  # fmt: skip
 
 

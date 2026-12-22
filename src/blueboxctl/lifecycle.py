@@ -77,6 +77,20 @@ from .provider import (
     never_started,
     run_prefix,
 )
+from .runstate import (
+    WATCH_SLACK_S,
+    cleanup_failed,
+    compute_state,
+    holds_slot,
+    may_compute,
+    nothing_sent,
+    outlived,
+    phase,
+    settle_after,
+    start_refused_since,
+    watch_limit,
+    withdrawn,
+)
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -87,7 +101,6 @@ HURRIED_ATTEMPTS = 2  # before a job exists, giving up early costs little
 MAX_BACKOFF_S = 30.0
 MISSING_POLLS = 5
 REFUSED_CANCEL_LOOKS = 3
-WATCH_SLACK_S = 120  # beyond the provider limit, before calling the state uncertain
 # How long an execution that the provider reports as unable to start is watched, from when
 # this tool first saw it so, before the watch stops and says so. It deletes nothing.
 START_REFUSED_WAIT_S = 120
@@ -179,8 +192,10 @@ def _failed_cleanup(error: BlueBoxError) -> dict[str, str]:
 
 def _watch_limit(record: Record) -> float:
     """After this, the provider must have ended the run, even if it started late."""
-    allowed: float = record.data["not_after_unix"] + record.data["provider_timeout_s"]
-    return allowed + SHUTDOWN_S + WATCH_SLACK_S
+    limit = watch_limit(record)
+    if limit is None:  # every version so far records both parts
+        raise InvalidInput("record_incomplete", f"run {record.run_id} has no recorded time limit")
+    return limit
 
 
 def _iso(unix: float | None) -> str | None:
@@ -195,18 +210,6 @@ def _moment(unix: float) -> str:
 def _provider_words(text: str) -> str:
     """The provider's own message, on one line and within the usual length."""
     return " ".join(text.split())[:MAX_PROVIDER_MESSAGE]
-
-
-def start_refused_since(record: Record) -> float | None:
-    """When this tool first saw the provider report that the run's execution cannot start.
-
-    None unless the last look still showed it so.
-    """
-    seen = (record.data.get("observed") or {}).get("start_refused_since")
-    try:
-        return datetime.fromisoformat(seen).timestamp() if isinstance(seen, str) else None
-    except ValueError:
-        return None
 
 
 # What the script may reach. A record from an older version has none of it, which was true.
@@ -1450,35 +1453,6 @@ class Lifecycle:
 # --- reporting --------------------------------------------------------------------------
 
 
-def nothing_sent(record: Record | None) -> bool:
-    """True only if no upload and no create call for this run can have reached the provider.
-
-    ``uploads`` is set to "possible" before the first upload. A record without it, from an
-    older version, proves nothing.
-    """
-    if record is None:
-        return True
-    return record.state in ("prepared", "voided") and record.data.get("uploads") == "none"
-
-
-def withdrawn(record: Record) -> bool:
-    """Recorded as never started. `_withdraw` writes this only once the job was seen gone."""
-    return bool((record.data.get("workload") or {}).get("category") == "start_refused")
-
-
-def outlived(record: Record) -> bool:
-    """Recorded as never started, yet its cleanup then found the execution still there."""
-    return (
-        withdrawn(record)
-        and record.state in ("cleaning", "cleanup_failed")
-        and record.data.get("cleanup", {}).get("reason") == "still_active"
-    )
-
-
-def cleanup_failed(record: Record) -> bool:
-    return bool(record.data.get("cleanup", {}).get("status") == "failed")
-
-
 def not_submitted(error: ProviderError) -> NotSubmitted:
     """The cause by name. Only for a run whose ledger entry proves that nothing was sent."""
     if isinstance(error, ProviderAuthError):
@@ -1544,52 +1518,8 @@ def next_command(record: Record, options: str = "") -> str | None:
     return f"blueboxctl fetch {record.run_id}{options}"
 
 
-_FINAL = ("succeeded", "failed", "cancelled")
-
-
-def compute_state(record: Record) -> str:
-    """Whether cloud compute may still exist for this run, from the ledger alone.
-
-    ``not_started``: nothing was sent, or the provider never started the execution and its
-    job was then deleted. ``unknown``: a create call may have reached the provider.
-    ``may_be_active``: submitted and not yet seen to end; the provider still stops it at its
-    own time limit, unless it reports that it cannot start it. ``ended``: the execution was
-    seen to end (the job or files may remain until cleanup is verified). A provider's final
-    state never changes, so an old observation of one is still true.
-
-    This says nothing about the workload's result or the cleanup; both are reported apart.
-    """
-    data = record.data
-    reason = data.get("cleanup", {}).get("reason")
-    if reason == "still_active":
-        return "may_be_active"
-    if reason == "leftovers_found":
-        return "unknown"
-    workload, warnings = data.get("workload") or {}, data.get("warnings") or []
-    if workload.get("category") == "never_confirmed":
-        return "unknown"
-    if workload.get("category") == "start_refused":
-        return "not_started"  # written only once its job was seen to be gone
-    if "provider_status_missing" in warnings and workload.get("category") != "launch_failed":
-        seen = (data.get("observed") or {}).get("provider_state")
-        return "ended" if seen in _FINAL else "unknown"
-    if record.state in ("prepared", "voided"):
-        return "not_started"
-    if record.state in ("submitting", "submit_unknown"):
-        return "unknown"
-    seen = (data.get("observed") or {}).get("provider_state")
-    if record.state in ("pending", "running", "cancelling"):
-        return "ended" if seen in _FINAL else "may_be_active"
-    # Later states are reached after the end, unless something was seen active again.
-    return "ended" if seen is None or seen in _FINAL else "may_be_active"
-
-
-def may_compute(record: Record) -> bool:
-    """Whether a cancellation could still have something to stop."""
-    return compute_state(record) in ("unknown", "may_be_active")
-
-
-def report(record: Record, options: str = "") -> dict[str, Any]:
+def report(record: Record, options: str = "", now: float | None = None) -> dict[str, Any]:
+    """``now`` decides only ``holds_slot``, for a run whose end was never seen."""
     data = record.data
     empty: dict[str, Any] = {}
     simulated = is_simulated(record.run_id)
@@ -1598,6 +1528,9 @@ def report(record: Record, options: str = "") -> dict[str, Any]:
         "mode": "simulated" if simulated else "live",
         "run_id": record.run_id,
         "state": record.state,
+        "phase": phase(record),
+        "holds_slot": holds_slot(record, time.time() if now is None else now),
+        "settle_after": settle_after(record),
         "compute_state": compute_state(record),
         "workload": data.get("workload", {"status": None}),
         "outputs": data.get("outputs", {"verified": False, "files": 0}),
