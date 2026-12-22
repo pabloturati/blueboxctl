@@ -450,7 +450,7 @@ def test_init_creates_only_with_new_ledger(
     code, budget = terminal.json("budget")
     assert (code, budget["ledger"]["install_id"]) == (0, made["install_id"])
     assert budget["ledger"]["strict"] is True
-    assert budget["ledger"]["created_by"] == "0.2.0"
+    assert budget["ledger"]["created_by"] == "0.3.0rc1"
     assert budget["ledger"]["created"].endswith("Z")
 
 

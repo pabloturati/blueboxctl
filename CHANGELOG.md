@@ -2,9 +2,9 @@
 
 Fields of the JSON output are added over time, never renamed or removed; see [JSON output](README.md#json-output). Changes before 0.3.0 are not listed here; see the commit history.
 
-## 0.3.0 (unreleased)
+## 0.3.0rc1 (release candidate, not released yet)
 
-Not released yet. A first candidate would be `0.3.0rc1`. With the defaults, a run does what it did in 0.2.0: no network, no secrets, the same job sent to Google byte for byte, and the same spec hash.
+A release candidate for 0.3.0. It is not tagged or published until that is approved. With the defaults, a run does what it did in 0.2.0: no network, no secrets, the same job sent to Google byte for byte, and the same spec hash.
 
 ### Added
 

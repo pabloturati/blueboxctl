@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "blueboxctl"
-version = "0.2.0"
+version = "0.3.0rc1"
 description = "Run one bounded Python script on ephemeral Google Cloud compute, and confirm nothing is left behind."
 readme = "README.md"
 requires-python = ">=3.12"

@@ -147,7 +147,7 @@ def test_repinning_needs_a_deliberate_step_and_is_recorded(terminal: Terminal) -
     assert (code, data["pin_changed"], data["pins"]) == (0, True, 2)
     assert data["last_pin"]["previous"] == first["pinned_settings"]
     assert data["last_pin"]["reason"] == "network for a test"
-    assert data["last_pin"]["tool_version"] == "0.2.0"
+    assert data["last_pin"]["tool_version"] == "0.3.0rc1"
     assert data["last_pin"]["at"].endswith("Z")
     assert terminal.call(*RUN)[0] == 0
     budget = terminal.json("budget")[1]

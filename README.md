@@ -82,7 +82,7 @@ blueboxctl --version
 **With uv,** from GitHub:
 
 ```bash
-uv tool install --constraints https://raw.githubusercontent.com/pabloturati/blueboxctl/v0.2.0/constraints.txt 'blueboxctl[gcp] @ git+https://github.com/pabloturati/blueboxctl@v0.2.0'
+uv tool install --constraints https://raw.githubusercontent.com/pabloturati/blueboxctl/v0.3.0rc1/constraints.txt 'blueboxctl[gcp] @ git+https://github.com/pabloturati/blueboxctl@v0.3.0rc1'
 ```
 
 Or from your own copy of this repository:
