@@ -17,7 +17,7 @@ import re
 import secrets
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -834,18 +834,25 @@ class Ledger:
                 )
         return self.get(seen.run_id)
 
-    def reopen(self, seen: Record, data: dict[str, Any]) -> Record:
+    def reopen(self, run_id: str, prepare: Callable[[Record], dict[str, Any] | None]) -> Record:
         """Put a run that is being cleaned up back to ``pending``, so that it holds a slot again.
 
-        Only if nobody changed it since ``seen``. The reservation is not touched.
+        ``prepare`` is given the record as it is now, inside the write lock, and returns its
+        new data, or None to leave it. So a field that another command wrote a moment ago,
+        such as a cancellation request, is neither lost nor a reason to give up. There is no
+        check of ``max_active_runs``: the run's job exists, and a recovery is never refused.
+        The reservation is not touched.
         """
         with self._write() as db:
-            if self.get(seen.run_id) == seen and seen.state in ("cleaning", "cleanup_failed"):
-                db.execute(
-                    "UPDATE runs SET state = 'pending', data = ? WHERE run_id = ?",
-                    (json.dumps(data), seen.run_id),
-                )
-        return self.get(seen.run_id)
+            record = self.get(run_id)
+            if record.state in ("cleaning", "cleanup_failed"):
+                data = prepare(record)
+                if data is not None:
+                    db.execute(
+                        "UPDATE runs SET state = 'pending', data = ? WHERE run_id = ?",
+                        (json.dumps(data), run_id),
+                    )
+        return self.get(run_id)
 
     def void(self, run_id: str, reason: str) -> Record:
         """Release a reservation. Only for runs that certainly never reached the provider."""

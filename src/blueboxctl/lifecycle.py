@@ -1221,10 +1221,20 @@ class Lifecycle:
         if not outlived(record):
             return record
         self.progress("this run was recorded as never started, but its job was still there")
-        stale = ("workload", "outputs", "cleanup")
-        data = {key: value for key, value in record.data.items() if key not in stale}
-        data["warnings"] = [item for item in data.get("warnings", []) if item != "start_refused"]
-        return self.ledger.reopen(record, data)
+
+        def reopened(current: Record) -> dict[str, Any] | None:
+            # Decided again on the record as it is inside the write: a field that `cancel`
+            # wrote without the lock a moment ago is kept, and does not stop the reopening.
+            if not outlived(current):
+                return None
+            stale = ("workload", "outputs", "cleanup")
+            data = {key: value for key, value in current.data.items() if key not in stale}
+            data["warnings"] = [
+                item for item in data.get("warnings", []) if item != "start_refused"
+            ]
+            return data
+
+        return self.ledger.reopen(record.run_id, reopened)
 
     def reconcile(self, run_id: str, *, discard: bool = False) -> Record:
         """Settle one named run that this ledger knows."""
