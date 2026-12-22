@@ -374,6 +374,7 @@ After a verified cleanup, the job and the run's files are gone. Log entries stay
 | `compute_state` | Whether compute may still exist. `not_started`: no job was created, or the provider never started the run and its job was deleted (`start_refused`). `unknown`: a create call may have arrived, or nobody saw the run end. `may_be_active`: submitted, and not yet seen to end. `ended`: the provider reported the end |
 | `workload.status` | What the script did: `succeeded`, `failed`, `timed_out`, `cancelled`, `unknown`, or null before collection |
 | `cleanup.status` | `pending`, `verified` or `failed` |
+| `cleanup.deleted`, `cleanup.not_found` | In a verified cleanup: what this command deleted and saw gone (`job`, `files`), and what it found already gone. `deleted` may be empty. `not_found` is missing in records of older versions |
 
 `state` is the tool's own step in the ledger. `compute_state` is what was last seen, and only `status` or `fetch` refresh it.
 
