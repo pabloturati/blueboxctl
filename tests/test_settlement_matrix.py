@@ -42,6 +42,9 @@ from blueboxctl.lifecycle import (
 )
 from blueboxctl.provider import execution_name, job_name, run_prefix
 
+# Every test here has a time limit, so that "no command loops" is checked, not only claimed.
+pytestmark = pytest.mark.usefixtures("time_limit")
+
 UNCLEAR = ProviderAmbiguous("provider_unclear", "DeadlineExceeded")
 DENIED = ProviderError("provider_rejected", "PermissionDenied")
 
@@ -306,7 +309,7 @@ def test_one_not_found_just_before_the_delete_records_nothing(bench: Bench) -> N
     settled_once(bench, run_id, reserved)
 
 
-def test_the_reviewers_scenario_converges_through_the_documented_commands(bench: Bench) -> None:
+def test_one_not_found_then_each_documented_command_converges_once(bench: Bench) -> None:
     """One "not found" inside the deletion, then `cancel`, `reconcile` and
     `reconcile --discard-outputs` in turn: the first stops with nothing recorded, and the
     next settles the run once; the others find it settled. No command loops."""

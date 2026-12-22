@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -108,6 +109,28 @@ def deletable(tmp_path: Path) -> Iterator[None]:
             mode = os.lstat(folder).st_mode
             if not stat.S_ISLNK(mode) and not mode & stat.S_IWUSR:
                 os.chmod(folder, stat.S_IMODE(mode) | stat.S_IWUSR)
+
+
+TEST_TIME_LIMIT_S = 120
+
+
+@pytest.fixture
+def time_limit() -> Iterator[None]:
+    """Fails a test that runs longer than it can: a command that loops would hang instead.
+
+    The fake clock moves only when the code sleeps, so a loop takes no fake time, only real.
+    """
+
+    def expired(signum: int, frame: object) -> None:
+        raise TimeoutError(f"the test took over {TEST_TIME_LIMIT_S} s: a command may loop")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(TEST_TIME_LIMIT_S)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class FakeClock:
