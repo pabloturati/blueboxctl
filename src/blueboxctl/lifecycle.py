@@ -1544,6 +1544,8 @@ def next_command(record: Record, options: str = "") -> str | None:
     if record.done and not cleanup_failed(record):
         return None
     if record.state == "held":
+        if may_compute(record):  # its end was not seen: look again; discarding is a person's call
+            return f"blueboxctl fetch {record.run_id}{options}"
         return f"blueboxctl reconcile {record.run_id} --discard-outputs{options}"
     if record.state in ("pending", "running", "cancelling") and start_refused_since(record):
         return f"blueboxctl cancel {record.run_id}{options}"

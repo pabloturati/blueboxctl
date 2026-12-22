@@ -425,7 +425,8 @@ def test_a_job_deleted_by_another_command_meanwhile_is_not_a_refusal(bench: Benc
     assert bench.cloud.count("delete_job") == 1, "only the other command deleted"
     assert record.state == "held"
     assert "provider_status_missing" in record.data["warnings"]
-    assert next_command(record) == f"blueboxctl reconcile {run_id} --discard-outputs"
+    # Its end was not seen: look again. Discarding is a person's decision, never the next step.
+    assert next_command(record) == f"blueboxctl fetch {run_id}"
 
 
 # --- the command line ---------------------------------------------------------------------------

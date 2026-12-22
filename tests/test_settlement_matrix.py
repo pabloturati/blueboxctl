@@ -41,6 +41,7 @@ from blueboxctl.lifecycle import (
     report,
 )
 from blueboxctl.provider import execution_name, job_name, run_prefix
+from blueboxctl.runstate import holds_slot
 
 # Every test here has a time limit, so that "no command loops" is checked, not only claimed.
 pytestmark = pytest.mark.usefixtures("time_limit")
@@ -90,11 +91,13 @@ def test_killed_after_the_delete_and_before_the_record_converges(bench: Bench) -
     record = bench.lifecycle().cancel(run_id)
     assert record.state == "held"
     assert "provider_status_missing" in record.data["warnings"]
-    assert next_command(record) == f"blueboxctl reconcile {run_id} --discard-outputs"
+    # Its end was not seen: look again. Discarding is a person's decision, never the next step.
+    assert next_command(record) == f"blueboxctl fetch {run_id}"
     record = bench.lifecycle().reconcile(run_id, discard=True)
     assert bench.cloud.count("delete_job") == 1, "never deleted twice"
     settled_once(bench, run_id, reserved)
     assert exit_code(record) == 20, "an unexplained end is reported as uncertain"
+    assert holds_slot(record, bench.clock.now()), "counted until its time limit all the same"
 
 
 def test_killed_after_the_record_and_before_the_cleanup_converges(bench: Bench) -> None:

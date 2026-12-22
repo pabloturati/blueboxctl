@@ -556,6 +556,15 @@ def _next_steps(record: Record, options: str) -> list[tuple[str, str]]:
         ]
     if state == "cancelling":
         return [(f"blueboxctl fetch {run}", "wait for the stop, collect and clean up")]
+    if state == "held" and may_compute(record):
+        return [
+            (f"blueboxctl fetch {run}", "look again; it is followed if its job is listed again"),
+            (
+                f"blueboxctl reconcile {run} --discard-outputs",
+                "your decision: clean up without the outputs (it stays counted as active "
+                "until its time limit)",
+            ),
+        ]
     if state == "held":
         return [
             (f"blueboxctl reconcile {run} --discard-outputs", "clean up without the outputs"),
