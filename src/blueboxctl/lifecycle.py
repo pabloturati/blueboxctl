@@ -1249,8 +1249,11 @@ class Lifecycle:
                 if record.state == "prepared":
                     self._abandon(record, "never_submitted")
             return self.ledger.get(run_id)
+        # A run recorded as never started had its job seen gone, and has no outputs to
+        # discard: it is only cleaned up, with or without --discard-outputs.
         if discard and record.state in ("held", "pending", "running", "cancelling"):
-            return self._discard(run_id)
+            if not withdrawn(record):
+                return self._discard(run_id)
         if record.state == "held":
             return record
         try:
