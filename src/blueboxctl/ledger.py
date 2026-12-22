@@ -74,6 +74,20 @@ def _holding(db: sqlite3.Connection, now: float) -> int:
     return sum(holds_slot(Ledger._record(row), now) for row in rows)
 
 
+def _previous_voids(earlier: Record) -> list[dict[str, Any]]:
+    """What is kept of a voided attempt when its key is used again: when, why, what was left."""
+    kept = {
+        "created_unix": earlier.created_unix,
+        "spec_hash": earlier.spec_hash,
+        "void_reason": earlier.data.get("void_reason"),
+        "uploads": earlier.data.get("uploads"),
+    }
+    for name in ("workload", "cleanup"):
+        if name in earlier.data:
+            kept[name] = earlier.data[name]
+    return [*earlier.data.get("previous_voids", []), kept]
+
+
 LEDGER_FILE = "ledger.db"
 # Anything here means that a ledger exists, or did: ``init --new-ledger`` never builds over it.
 REMNANTS = (*(f"{LEDGER_FILE}{end}" for end in ("", "-journal", "-wal", "-shm")), "locks")
@@ -744,12 +758,14 @@ class Ledger:
             # First, and in the same transaction: a freeze that came first is never missed.
             if (custody := _custody(db)).state != "active":
                 raise custody_refused(custody, self.path)
-            # A voided run certainly never became a job, so its key is free again.
+            # A voided run certainly never became a job, so its key is free again. Its record
+            # is kept in the new one: the attempt is part of the history.
             earlier = self.find(run_id)
             if earlier is not None and earlier.state == "voided":
                 db.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
                 if earlier.data.get("uploads") != "none":
                     data = data | {"uploads": "possible"}  # its files may still be there
+                data = data | {"previous_voids": _previous_voids(earlier)}
             found = db.execute("SELECT spec_hash FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if found:
                 if found[0] != spec_hash:

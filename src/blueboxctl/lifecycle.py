@@ -1533,7 +1533,7 @@ def report(record: Record, options: str = "", now: float | None = None) -> dict[
     data = record.data
     empty: dict[str, Any] = {}
     simulated = is_simulated(record.run_id)
-    return {
+    found = {
         "schema_version": 1,
         "mode": "simulated" if simulated else "live",
         "run_id": record.run_id,
@@ -1558,3 +1558,6 @@ def report(record: Record, options: str = "", now: float | None = None) -> dict[
         "warnings": data.get("warnings", []),
         "next_command": next_command(record, options),
     }
+    if "previous_voids" in data:  # only when its key was used again after a voided attempt
+        found["previous_voids"] = data["previous_voids"]
+    return found
