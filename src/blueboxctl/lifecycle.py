@@ -213,6 +213,16 @@ def _failed_cleanup(error: BlueBoxError) -> dict[str, str]:
     return {"status": "failed", "reason": error.code, "message": error.message}
 
 
+def _verified_cleanup(checked_at: str | None, gone: dict[str, bool]) -> dict[str, Any]:
+    """What this command saw gone: what it deleted, and what it found already absent."""
+    return {
+        "status": "verified",
+        "checked_at": checked_at,
+        "deleted": [name for name, deleted in gone.items() if deleted],
+        "not_found": [name for name, deleted in gone.items() if not deleted],
+    }
+
+
 def _watch_limit(record: Record) -> float:
     """After this, the provider must have ended the run, even if it started late."""
     limit = watch_limit(record)
@@ -1065,13 +1075,16 @@ class Lifecycle:
                 raise Uncertain("foreign_files", f"files under {prefix} belong to another run")
         return items
 
-    def _delete_files(self, record: Record) -> None:
-        """Delete this run's folder. The specification goes last, as proof of ownership."""
+    def _delete_files(self, record: Record) -> bool:
+        """Delete this run's folder. The specification goes last, as proof of ownership.
+
+        True if files were deleted and are no longer listed, False if none were listed.
+        """
         prefix = run_prefix(record.run_id)
         spec_name = prefix + SPEC_FILE
         items = self._owned_files(record)
         if not items:
-            return
+            return False
         items.sort(key=lambda item: item.name == spec_name)
         for item in items:
             if not item.name.startswith(prefix):  # never trust a listing blindly
@@ -1079,11 +1092,13 @@ class Lifecycle:
             self._read(self.provider.delete_object, item)
         if self._read(self.provider.list_objects, prefix):
             raise ProviderAmbiguous("files_remain", "some files are still listed")
+        return True
 
-    def _delete_job(self, record: Record, *, unstarted: bool = False) -> None:
+    def _delete_job(self, record: Record, *, unstarted: bool = False) -> bool:
         """Delete the run's job, only once its execution was seen to end.
 
         With ``unstarted``, only while its execution has never started instead: see _withdraw.
+        True if the job was deleted and is no longer found, False if it was not found.
         """
         job = self._find_owned_job(record)
         if job is None and unstarted:
@@ -1095,7 +1110,7 @@ class Lifecycle:
                 f"was deleted or recorded. Run `blueboxctl cancel {record.run_id}` again",
             )
         if job is None:
-            return
+            return False
         execution = self._read(self.provider.get_execution, job.name, execution_name(record.run_id))
         if unstarted and (execution is None or not never_started(execution)):
             raise Uncertain(
@@ -1108,19 +1123,23 @@ class Lifecycle:
         self._read(self.provider.delete_job, job)
         for attempt in range(READ_ATTEMPTS):
             if self._read(self.provider.get_job, job.name) is None:
-                return
+                return True
             self.clock.sleep(min(MAX_BACKOFF_S, 2.0**attempt))
         raise ProviderAmbiguous("job_remains", "the job is still listed after deletion")
 
-    def _clean(self, record: Record, *, discard: bool = False) -> Record:
+    def _clean(self, record: Record, *, discard: bool = False, job_deleted: bool = False) -> Record:
+        """Delete the job and the files, and record what was deleted and what was not found.
+
+        ``job_deleted``: this command has already deleted the job and seen it gone.
+        """
         if record.done or (record.state == "held" and not discard):
             return record
         self.progress("cleaning up")
         began = self.clock.monotonic()
         record = self.ledger.update(record.run_id, "cleaning")
         try:
-            self._delete_job(record)
-            self._delete_files(record)
+            gone = {"job": self._delete_job(record) or job_deleted}
+            gone["files"] = self._delete_files(record)
         except (ProviderError, Uncertain) as error:
             return self.ledger.update(
                 record.run_id,
@@ -1134,12 +1153,8 @@ class Lifecycle:
             record.run_id,
             "closed",
             timings=timings,
-            cleanup={
-                "status": "verified",
-                "checked_at": _iso(self.clock.now()),
-                "deleted": ["job", "files"],
-                "not_deleted": ["log entries (they expire with the project's retention)"],
-            },
+            cleanup=_verified_cleanup(_iso(self.clock.now()), gone)
+            | {"not_deleted": ["log entries (they expire with the project's retention)"]},
         )
 
     # --- commands on existing runs ------------------------------------------------------
@@ -1205,7 +1220,7 @@ class Lifecycle:
                         f"`blueboxctl fetch {run_id}` follows it",
                     )
                 self.progress("the provider never started this run; deleting its job")
-                self._delete_job(record, unstarted=True)
+                job_deleted = self._delete_job(record, unstarted=True)
                 # The job is gone, and with it the execution: only now is the record changed.
                 record = self.ledger.update(
                     run_id,
@@ -1220,7 +1235,7 @@ class Lifecycle:
                     outputs={"verified": False, "files": 0, "directory": None, "problems": []},
                     warnings=sorted({*record.data.get("warnings", []), "start_refused"}),
                 )
-                return self._clean(record)
+                return self._clean(record, job_deleted=job_deleted)
         # Another command has moved it on, or the provider now shows something else.
         return self.finish(run_id)
 
@@ -1311,12 +1326,8 @@ class Lifecycle:
             produced = bool(_runner_left(record.run_id, files))
             if job is None and record.state == "voided" and not produced:
                 # Uploads of a run that never became a job. Its key stays free.
-                self._delete_files(record)
-                cleanup = {
-                    "status": "verified",
-                    "checked_at": _iso(self.clock.now()),
-                    "deleted": ["files"],
-                }
+                gone = {"files": self._delete_files(record)}
+                cleanup = _verified_cleanup(_iso(self.clock.now()), gone)
                 return self.ledger.revise(record, "voided", record.data | {"cleanup": cleanup})
             amount = Decimal(record.data["estimate"]["total_usd"])
             if "outputs" not in record.data and (job is not None or produced):

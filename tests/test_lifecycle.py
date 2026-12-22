@@ -809,6 +809,41 @@ def test_deletion_that_does_not_happen_is_not_verified(bench: Bench) -> None:
     assert record.data["cleanup"]["reason"] == "job_remains"
 
 
+def test_cleanup_lists_what_it_deleted(bench: Bench) -> None:
+    cleanup = report(run(bench))["cleanup"]
+    assert cleanup["status"] == "verified"
+    assert (cleanup["deleted"], cleanup["not_found"]) == (["job", "files"], [])
+    assert cleanup["not_deleted"] == ["log entries (they expire with the project's retention)"]
+    assert bench.leftovers() == 0
+
+
+def test_a_job_already_gone_is_recorded_as_not_found_not_as_deleted(bench: Bench) -> None:
+    bench.cloud.fail("delete_object", REFUSED)
+    record = run(bench)
+    assert record.state == "cleanup_failed"
+    assert bench.cloud.count("delete_job") == 1, "the first cleanup deleted the job"
+    cleanup = report(bench.lifecycle().reconcile(record.run_id))["cleanup"]
+    assert cleanup["status"] == "verified"
+    assert (cleanup["deleted"], cleanup["not_found"]) == (["files"], ["job"])
+    assert bench.cloud.count("delete_job") == 1, "this command deleted no job"
+    assert bench.leftovers() == 0
+
+
+def test_files_already_gone_are_recorded_as_not_found_not_as_deleted(bench: Bench) -> None:
+    bench.cloud.fail("delete_job", REFUSED)
+    record = run(bench)
+    assert record.state == "cleanup_failed"
+    for path in list((bench.cloud.root / "objects").rglob("*")):
+        if path.is_file():
+            path.unlink()  # gone by the bucket's rule, say
+    deletions = bench.cloud.count("delete_object")
+    cleanup = report(bench.lifecycle().reconcile(record.run_id))["cleanup"]
+    assert cleanup["status"] == "verified"
+    assert (cleanup["deleted"], cleanup["not_found"]) == (["job"], ["files"])
+    assert bench.cloud.count("delete_object") == deletions, "this command deleted no file"
+    assert bench.leftovers() == 0
+
+
 def test_cleanup_refuses_while_the_execution_is_active(bench: Bench) -> None:
     lifecycle = bench.lifecycle()
     record = lifecycle.submit(bench.request(), bench.out())

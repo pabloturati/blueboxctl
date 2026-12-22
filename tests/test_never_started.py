@@ -210,6 +210,7 @@ def test_cancel_settles_it_once_the_start_window_has_closed(bench: Bench) -> Non
     }  # fmt: skip
     assert record.data["cleanup"]["status"] == "verified"
     assert record.data["cleanup"]["deleted"] == ["job", "files"]
+    assert record.data["cleanup"]["not_found"] == []
     assert "start_refused" in record.data["warnings"]
     assert record.reserved_usd == reserved, "the bill is unknown: the reservation stays"
     data = report(record)
@@ -218,6 +219,24 @@ def test_cancel_settles_it_once_the_start_window_has_closed(bench: Bench) -> Non
     assert bench.cloud.count("delete_job") == 1
     assert active(bench) == 0
     assert not bench.out().exists(), "no output folder for a run that never ran"
+
+
+def test_a_settlement_interrupted_after_the_job_was_deleted_records_it_as_not_found(
+    bench: Bench,
+) -> None:
+    run_id = unstartable(bench)
+    after_the_start_window(bench, run_id)
+    bench.cloud.fail("delete_object", ProviderError("provider_rejected", "PermissionDenied"))
+    record = bench.lifecycle().cancel(run_id)
+    assert record.state == "cleanup_failed"
+    assert record.data["workload"]["category"] == "start_refused"
+    assert bench.cloud.count("delete_job") == 1
+    record = bench.lifecycle().reconcile(run_id)
+    cleanup = record.data["cleanup"]
+    assert (record.state, cleanup["status"]) == ("closed", "verified")
+    assert (cleanup["deleted"], cleanup["not_found"]) == (["files"], ["job"])
+    assert bench.cloud.count("delete_job") == 1, "the job was deleted by the earlier command"
+    assert bench.leftovers() == 0
 
 
 def test_settling_again_changes_nothing(bench: Bench) -> None:

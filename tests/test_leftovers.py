@@ -143,9 +143,44 @@ def test_uploads_that_a_voided_run_left_behind_are_deleted(bench: Bench) -> None
     record = bench.lifecycle().reconcile(run_id)
     assert (record.state, bench.leftovers()) == ("voided", 0)
     assert record.data["cleanup"]["status"] == "verified"
+    assert (record.data["cleanup"]["deleted"], record.data["cleanup"]["not_found"]) == (
+        ["files"], [],
+    )  # fmt: skip
     lifecycle = bench.lifecycle()
     again = lifecycle.finish(lifecycle.submit(bench.request(), bench.out()).run_id)
     assert exit_code(again) == 0, "the key is still free"
+
+
+def test_uploads_of_a_voided_run_already_gone_are_not_recorded_as_deleted(bench: Bench) -> None:
+    bench.cloud.fail("upload", None, *[UNCLEAR] * 5)
+    bench.cloud.fail("list_objects", *[UNCLEAR] * 5)
+    with pytest.raises(ProviderError):
+        bench.lifecycle().submit(bench.request(), bench.out())
+    run_id = make_run_id(bench.config, "k1")
+    bench.cloud.faults.clear()
+    for path in list((bench.cloud.root / "objects").rglob("*")):
+        if path.is_file():
+            path.unlink()  # gone by the bucket's rule, say
+    assert bench.leftovers() == 0
+    deletions = bench.cloud.count("delete_object")
+    record = bench.lifecycle().reconcile(run_id)
+    assert record.state == "voided"
+    cleanup = record.data["cleanup"]
+    assert cleanup["status"] == "verified"
+    assert (cleanup["deleted"], cleanup["not_found"]) == ([], ["files"])
+    assert bench.cloud.count("delete_object") == deletions
+
+
+def test_a_lost_submission_closed_without_its_job_records_the_job_as_not_found(
+    bench: Bench,
+) -> None:
+    bench.cloud.mode = "manual"
+    run_id = lost_submission(bench)
+    record = bench.lifecycle().reconcile(run_id)
+    cleanup = record.data["cleanup"]
+    assert (record.state, cleanup["status"]) == ("closed", "verified")
+    assert (cleanup["deleted"], cleanup["not_found"]) == (["files"], ["job"])
+    assert bench.cloud.count("delete_job") == 0
 
 
 def test_a_job_that_appears_while_its_submission_expires_is_collected(bench: Bench) -> None:
