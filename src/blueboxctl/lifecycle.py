@@ -1251,9 +1251,9 @@ class Lifecycle:
             return self.ledger.get(run_id)
         # A run recorded as never started had its job seen gone, and has no outputs to
         # discard: it is only cleaned up, with or without --discard-outputs.
-        if discard and record.state in ("held", "pending", "running", "cancelling"):
-            if not withdrawn(record):
-                return self._discard(run_id)
+        active = ("held", "pending", "running", "cancelling")
+        if discard and record.state in active and not withdrawn(record):
+            return self._discard(run_id)
         if record.state == "held":
             return record
         try:
