@@ -22,6 +22,7 @@ Two ways to use BlueBox without an account, a sign-in, a configuration or any co
 | Google Cloud: jobs, storage, logs | Local files that follow the documented behavior, as the project understands it |
 | Start-up time, speed, CPU type, billing | **Not modeled.** Never read a simulated time as a cloud time |
 | The sandbox and its blocked network | **Not there.** The runner's isolation check is answered by the simulator |
+| Time to delete a sandbox | The simulated launcher has 30 s, for computers with many processes. The real runner keeps 5 s. This is a difference of the simulator only |
 | Permissions, quota, outages | Not modeled. The test suite injects some failures; the command line does not |
 
 A passed simulation shows that the script and the request work together here. It does not show that a live run will work. It is not a Google emulator.

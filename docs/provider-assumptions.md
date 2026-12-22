@@ -122,11 +122,23 @@ Added for 0.3.0. **Not verified live.** Tested against the simulator and the req
 
 ### A job that the provider reports missing (P14)
 
-A known limit, in the tool since 0.2.0. **Unverified**, and no live check is planned: a wrong "not found" cannot be caused on purpose.
+A known limit. The assumption is in the tool since 0.2.0; the way a missing job is counted changed in 0.3.0. **Unverified**, and no live check is planned: a wrong "not found" cannot be caused on purpose. The counting described here was tested offline only.
 
 | # | Assumption | What the tool does now | If wrong |
 | --- | --- | --- | --- |
-| P14 | When the provider answers "not found" for a run's job five times in a row (polls about 2 s apart), the job is really gone | One such answer proves nothing. After five in a row, the watch stops and the run is held (`held`, warning `provider_status_missing`, `compute_state` `unknown` unless an end had already been seen). A held run no longer counts as an active run. Its reservation is kept, so the daily limit still counts it | If the job does still exist, it can run while its slot is free, so one more run than `max_active_runs` could be active. The daily limit holds; only the active-run limit could be exceeded. `reconcile RUN --discard-outputs` deletes nothing while the job is seen with an active execution |
+| P14 | When the provider answers "not found" for a run's job five times in a row (polls about 2 s apart), the job is really gone | One such answer proves nothing. After five in a row, the watch stops and the run is held (`held`, warning `provider_status_missing`, `compute_state` `unknown` unless an end had already been seen). The tool cannot prove that a job reported as "not found" does not run, so such a run keeps its place among the active runs (`max_active_runs`) until the provider's own time limit must have ended any execution of it, or until a command settles it. Its reservation is kept, so the daily limit still counts it | If the job does still exist, it keeps running for at most that time limit, and the run still counts as active, so no new run is let in beside it. The risk is bounded by time and by the operator's decision, not removed. `reconcile RUN --discard-outputs` deletes nothing while the job is seen with an active execution |
+
+**Who holds a place.** One rule is used by admission, `budget` (`active_runs`), `list` and the reports. Every run in a slot state (prepared, submitting, submit_unknown, pending, running, cancelling) holds a place. So does a run that is not finished but whose end was never seen (`compute_state` `unknown` or `may_be_active`), such as a held run whose job was reported missing. It keeps its place until the *watch limit*: the end of its start window, plus the run's provider time limit, plus 10 s of shutdown, plus a margin of 120 s. After that, no execution of it can still be running, because the provider ends a task at its own time limit and the runner refuses to start a script after the start window. A run recorded as never started whose execution then turned out to still exist (it "outlived" the record) keeps its place until `cancel` settles it. A finished run (`closed`, `voided`) never holds a place. In 0.2.0 and earlier candidates, a held run whose job was reported missing freed its place at once.
+
+**Recovery is never refused; admission is.** A run that comes back, such as a never-started run whose job outlived its record, or a finished run whose job or files reappear, takes its place back without a limit check. The count can then be above `max_active_runs`, and only in that way. While the count is at or above the limit, every new run is refused with `too_many_active`.
+
+**The operator's way out** for a held run whose end was not seen:
+
+- Wait until its watch limit has passed. It then stops counting, and stays `held` until you decide about its outputs.
+- Run `blueboxctl fetch RUN` again. If the job is listed again, the run is followed.
+- Run `blueboxctl reconcile RUN --discard-outputs`. This is an explicit decision: the run is closed now, its place is freed, its reservation stays, `compute_state` stays `unknown`, and the exit code is 20.
+
+The human output of a run that is still counted without being in a slot state has a line starting `Slot`. In JSON, read `holds_slot` together with `compute_state`.
 
 ### First live check (December 2026)
 
@@ -142,5 +154,5 @@ A known limit, in the tool since 0.2.0. **Unverified**, and no live check is pla
 | A39, P9, P10 | Without the worker's permission on the secret, the provider never started the execution (it did not fail at the runner's read), for more than 20 minutes. The tool of that build could not settle it; its job was deleted by hand. The re-check on `df31a0c` saw `start_refused` (exit 20) about two minutes after "not started"; inside the start window, `cancel` ended with exit 20 and deleted nothing; `reconcile` ended with exit 20 (`start_refused`, and `still_active` with `--discard-outputs`); after the window, `cancel` deleted the job and files, confirmed both gone and closed the run (`not_started`, exit 10); a second `cancel` changed nothing |
 | P5 | `logs --json` gave JSON lines back with sorted keys. How long entries take to appear was not measured |
 | Lifecycle | Script failure, the time limit, `cancel` of a run with a secret, and the one-active-run limit behaved as documented. Cleanup was verified for every run except the first never-started one, whose job was deleted by hand; in the re-check, `cancel` verified it. Once, `run` stayed at `pending` for more than a minute after the execution had ended, then finished correctly by itself; the computer may have slept, and it was not seen again with sleep prevented. This is not explained |
-| **Not checked** | P2 as a whole: with the network on, five addresses on the host's side were tried and none connected (refused or timed out), which does not settle P2. P4, P6 and P8 (billing; pending), P11 (sleep), P12 (the network label), P13, billed cost against the estimate, larger images, egress limited to chosen destinations |
+| **Not checked** | P2 as a whole: with the network on, five addresses on the host's side were tried and none connected (refused or timed out), which does not settle P2. P4 (the secret volume's own owner, mode and links), P6 (billing data) and P8 (caller labels in billing data), both pending, P11 (sleep), P12 (the network label), P13, billed cost against the estimate, larger images, egress limited to chosen destinations |
 

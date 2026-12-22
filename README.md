@@ -56,7 +56,7 @@ With `--tasks`, every task gets the same script and is told which slice is its o
 - **Cap your bill.** Limits work on estimates. The estimate leaves out internet traffic if the sandbox ever failed to block it, log lines that Google writes about the sandbox, and anything else in the project. With the [opt-in network](#opt-in-access-for-the-script), it also leaves out all of the script's internet traffic.
 - **Make untrusted code safe.** The sandbox passed one set of checks here, which is not proof. See the [threat model](docs/threat-model.md).
 - **Share a budget.** Daily limits work on one machine.
-- **Keep counting a run whose job Google reports missing.** After five "not found" answers in a row (about 8 s), the run is held, its compute is marked `unknown`, and it stops counting as an active run. Its reservation is kept, so the daily limit holds; if the answers were wrong and the job still exists, only the active-run limit could be exceeded. See [P14](docs/provider-assumptions.md#a-job-that-the-provider-reports-missing-p14).
+- **Prove that a job Google calls "not found" is gone.** After five "not found" answers in a row (about 8 s), the run is held and its compute is marked `unknown`. It keeps its place among the active runs until the provider's own time limit must have ended any execution of it, or until you settle it, so new runs may be refused meanwhile. Its reservation is kept either way. See [P14](docs/provider-assumptions.md#a-job-that-the-provider-reports-missing-p14).
 - Install packages, build images, use GPUs or run services. Run more than 4 tasks at once, unless your configuration [explicitly allows it](#more-than-4-tasks).
 
 ## Requirements
@@ -204,11 +204,14 @@ The 2-day rule is part of the [one-time setup](#one-time-owner-setup). A bucket 
 - `--max-estimated-cost USD` is a **refusal threshold**: the run is refused before anything is created if the estimate is above it. It does not cap the bill, and it can only lower the per-run limit. The configuration's `[policy]` sets the per-run and daily limits.
 - **Billing data arrives hours later** (2 to 4 hours in the study). The tool never shows billed cost; `Usage` is derived from provider times and is not a bill.
 - The packaged prices are dated 2026-12-18. After 30 days, `plan` and `run` refuse with `price_stale` (exit 4) until `src/blueboxctl/prices.json` is checked and updated.
+- **Money rule.** A submitted run's estimate (`reserved_usd`) stays counted in the UTC day of its submission. Closing or settling a run frees its place among the active runs, never its money. Only a `voided` run, where no create call reached the provider, is released to $0. The estimate is an upper estimate, not a bill, and it is never corrected afterwards: `billed_cost_usd` is always null, so read the bill from billing data.
 - `blueboxctl budget` shows the limits, today's reserved total (UTC), what is left, the number of active runs, the price table's dates and the ledger's pin. It reads the ledger only: it signs in nowhere, writes nothing and creates no ledger. A ledger it cannot read is an error, never an empty budget.
 
 ### The ledger, and strict state
 
 The daily total and the active runs are counted in a local ledger, in `$BLUEBOX_STATE` or `~/.local/state/blueboxctl`. By default the first command creates it. A new ledger starts from zero, so a different `BLUEBOX_STATE` would also be a new daily budget.
+
+**Active runs.** The same rule counts them for a new run, for `budget` (`active_runs`), for `list` and for the reports. A run holds a place while it is being prepared, submitted, pending, running or cancelling. It also holds one if it is not finished and nobody saw its end (`compute_state` `unknown` or `may_be_active`), for example a run held after its job was reported "not found". Such a run keeps its place until the provider's own time limit must have ended any execution of it (the end of its start window, plus its provider time limit, 10 s of shutdown and 120 s of margin), or until a command settles it. Finished runs (`closed`, `voided`) never hold a place. A run that comes back, such as a finished run whose job reappears, takes its place back without any check, so the count can go above `max_active_runs` that way only. While the count is at or above the limit, every new run is refused with `too_many_active` (exit 3). Details and the way out: [P14](docs/provider-assumptions.md#a-job-that-the-provider-reports-missing-p14).
 
 To make that a refusal instead, turn on strict state, with `strict_state = true` in the configuration or `BLUEBOX_STRICT_STATE=1`. The variable can turn it on, never off. Then every live command, `plan` and `budget` included, refuses with exit 2, before any sign-in:
 
@@ -338,6 +341,8 @@ api = "projects/my-bluebox-lab/secrets/api-token/versions/3"
 | "belongs to another project, region or bucket" | Use the `--config` that the run was started with. The commands that the tool prints include it |
 | Exit 20, "uncertain" | The tool could not confirm what happened, and will not resubmit. Follow the `Next` line: usually `blueboxctl fetch RUN` or `blueboxctl reconcile RUN` |
 | `held` | Outputs could not be verified, or files exist that no result explains. Read the problems, then `blueboxctl fetch RUN` again or `blueboxctl reconcile RUN --discard-outputs` |
+| `held` after "not found" for the job, with a `Slot` line saying that the run is still counted | The tool cannot prove that the job is gone, so the run keeps its place among the active runs. Wait until its time limit has passed (it then stops counting, and stays `held`), or run `blueboxctl fetch RUN` again (it follows the run if the job is listed again), or decide with `blueboxctl reconcile RUN --discard-outputs`: that closes it now, frees its place, keeps its reservation, leaves `compute_state` `unknown` and exits 20 |
+| Exit 3 with `too_many_active` | The runs that hold a place are at the limit. `blueboxctl list --active` shows them; settle one first |
 | Exit 30, cleanup incomplete | Something could not be deleted, also after a cancelled preparation. `blueboxctl reconcile RUN` retries. Files left behind are deleted by the bucket's 2-day rule |
 | Not sure anything is left | `blueboxctl reconcile` lists leftovers and deletes nothing |
 
@@ -372,6 +377,22 @@ After a verified cleanup, the job and the run's files are gone. Log entries stay
 
 `state` is the tool's own step in the ledger. `compute_state` is what was last seen, and only `status` or `fetch` refresh it.
 
+Run reports also have three fields that are worked out from the ledger record and never stored. `phase` says in one word what the run is and what to do next. It never hides `compute_state`: read both, and treat `unknown` as unknown.
+
+| `phase` | Meaning, and what to do |
+| --- | --- |
+| `preparing` | Recorded, not yet submitted |
+| `not_submitted` | Voided: nothing was sent. The same `--idempotency-key` may be used again |
+| `submission_unknown` | A create call may have arrived. Never submit again; `blueboxctl reconcile RUN` later |
+| `active` | Submitted and in progress. `fetch RUN` waits for it |
+| `start_refused` | The provider says it cannot start the run. `blueboxctl cancel RUN` once `settle_after` has passed |
+| `held` | Waiting for your decision: `fetch RUN` again, or `reconcile RUN --discard-outputs` |
+| `cleaning` | Collected, cleanup not yet verified |
+| `cleanup_failed` | Something could not be deleted. `blueboxctl reconcile RUN` |
+| `closed` | Finished and cleaned up (or cancelled before any job) |
+
+`holds_slot` is true if the run counts among the active runs (see [the ledger](#the-ledger-and-strict-state)). `settle_after` is the end of the run's start window (UTC, ISO 8601), only while `phase` is `start_refused`, otherwise null. A run report has `previous_voids` only if its idempotency key was used again after a voided attempt: a list with, for each earlier attempt, `created_unix`, `spec_hash`, `void_reason`, `uploads` and, if present, `workload` and `cleanup`.
+
 Once the execution has ended, `observed` also has these. `null` means unknown:
 
 | Field | Meaning |
@@ -381,17 +402,70 @@ Once the execution has ended, `observed` also has these. `null` means unknown:
 
 `outputs.verified` is true only if every task left a valid result and every file matched. A run that failed or was cancelled can have `false` there and still be fully cleaned up.
 
-While the provider reports that a run's execution cannot start, `observed.start_refused_since` says since when this tool has seen that, and `next_command` is `blueboxctl cancel RUN`. Once `cancel` has settled such a run, `workload.category` is `start_refused` (status `failed`, no exit code) and `warnings` holds `start_refused`: the script never ran, and no task time was seen. Its reservation is kept, as for any submitted run: it stays in `reserved_usd` and in the reserved total of the UTC day the run was submitted, because a job existed and only billing data can show whether anything was billed. It is counted once; repeating `cancel` or `reconcile` adds or releases nothing. The run no longer holds an active slot once it is closed, so `budget` stops counting it among `active_runs` and a new run can start. The bill, if any, is in the billing data.
+While the provider reports that a run's execution cannot start, `observed.start_refused_since` says since when this tool has seen that, and `next_command` is `blueboxctl cancel RUN`. Once `cancel` has settled such a run, `workload.category` is `start_refused` (status `failed`, no exit code) and `warnings` holds `start_refused`: the script never ran, and no task time was seen. Its reservation is kept, as for any submitted run: it stays in `reserved_usd` and in the reserved total of the UTC day the run was submitted, because a job existed and only billing data can show whether anything was billed. It is counted once; repeating `cancel` or `reconcile` adds or releases nothing. Once the run is closed, it no longer holds a place among the active runs, so `budget` stops counting it in `active_runs` and a new run can start. Closing frees the place, not the money. The bill, if any, is in the billing data.
 
 `warnings` can then hold `start_spread_above_60_s`, `overlap_below_task_count` or `concurrency_unknown`. They do not change the result or the exit code. Each task's CPU model is in `workload.tasks[].environment.cpu`.
 
 `access` says what the script was allowed to reach: `network` is `none` or `internet`, `secrets` lists the names of the secrets it was given, never their values, and `secret_delivery` (only when there are secrets) is `script-user` or `any-sandbox-user` (see [Opt-in access](#opt-in-access-for-the-script)). A run recorded by an older version reports `none` and `[]`, which was true then. `plan --json` has the same field. With opt-in access, each task in `workload.tasks[]` can also have `probes` (what each network check met, with the network on) and `secret_delivery` (the delivery, user IDs, and the mode and owner of each secret file, never a value).
 
-Each row of `list --json` has `run_id`, `state`, `workload`, `reserved_usd`, `created` (UTC, ISO 8601), `idempotency_key`, `labels` and `access`. A run recorded by an older version has `null` and `{}` for the key and labels, and `none` and `[]` for access.
+Each row of `list --json` has `run_id`, `state`, `phase`, `holds_slot`, `workload`, `reserved_usd`, `created` (UTC, ISO 8601), `idempotency_key`, `labels` and `access`. A run recorded by an older version has `null` and `{}` for the key and labels, and `none` and `[]` for access.
+
+A program should also read [Using blueboxctl from a program](#using-blueboxctl-from-a-program).
 
 `logs --json` has `lines` (the text of each line, oldest first) and `entries`: the same lines, each with `text`, `timestamp` (UTC), `insert_id` and `task_index`, `null` where the provider did not say. A line that the script printed as one JSON object is given back as JSON (with sorted keys, and whole numbers as integers), never in Python's notation. This was tested against stand-in log entries, and seen once live, where `logs --json` gave such lines back with sorted keys; how long entries take to appear was [not measured](docs/provider-assumptions.md#first-live-check-december-2026).
 
 `budget --json` has `ledger` (`path`, `exists`, `install_id`, `strict`, `bound`, `created`, `created_by`, `custody`, `content_sha256`, `pinned_settings`, `pins`, `last_pin`), `today_utc`, `reserved_today_usd`, `remaining_today_usd`, `active_runs`, `limits` (the configuration's `[policy]`), `policy_version`, `settings_version`, `settings_match_pin` (`null` without a pin) and `prices` (`as_of`, `max_age_days`, `usable_until`, `usable`). `init --json` has `ledger`, `created`, `install_id`, `bound`, `pin_changed`, `pinned_settings`, `pins`, `last_pin` (`version`, `parts`, `previous`, `at`, `tool_version`, `reason`), `custody` and `custody_changed`. `custody` is `state` (`active`, `frozen` or `retired`), `since` (UTC), `reason`, `handover` (the hand-over ID, for a copy or a retired ledger) and `records`; a ledger without any record is `active`. `content_sha256` is a digest of the ledger's runs, settings and pins, not of the file. `backup --json` has `ledger`, `backup`, `install_id`, `handover`, `retired`, `runs`, `content_sha256` and `file_sha256`.
+
+## Using blueboxctl from a program
+
+The command line with `--json` is the supported interface for a program. There is no supported Python API: the package exports only `__version__`. The new fields and the counting rules below were tested offline or in the simulator only. A simulated result says nothing about Google Cloud.
+
+**How to call it**
+
+- Use the absolute path of the binary, and pass `--config ABS_PATH` on every call. Do not rely on the working directory or on `BLUEBOX_CONFIG`.
+- Name the state folder with an absolute path, with `state_path` in the configuration or `BLUEBOX_STATE`, and turn on [strict state](#the-ledger-and-strict-state).
+- Pass `--json`, and `--out ABS_DIR` where outputs are collected.
+- Give the process a minimal environment: the variables the tool needs, and nothing else.
+- Check `blueboxctl --version` at start-up, and refuse a version you have not tested.
+
+**Before any submission.** Read `blueboxctl budget --json`. It signs in nowhere and changes nothing. Submit only if all of this holds:
+
+| Field | Required |
+| --- | --- |
+| `ledger.exists` | `true` |
+| `ledger.strict` | `true` |
+| `ledger.bound` | `true` |
+| `ledger.custody.state` | `"active"` |
+| `ledger.pinned_settings` | not null (a pin exists) |
+| `settings_match_pin` | `true` (it is `null` without a pin) |
+| `prices.usable` | `true` |
+
+**Submitting.** Always pass `--idempotency-key`, and write the key down before the call. Use `run --detach --json`: it returns once the run is recorded (exit 0) and `fetch RUN` collects it later. If the call returns no clear answer, was killed or timed out, repeat the same command with the same key: the same request returns the same run and never a second job. A new key means a new run, so do not use one to retry an unclear call. A new key is only certain to be safe when nothing was sent: after `not_submitted` (exit 6, `"submitted": false`), or after a refusal that came before any reservation (an `error` and no `run_id`, such as exit 2, 3 or 4). In those cases the same key is free again as well.
+
+**Reading the answer**
+
+- Read exactly one JSON document from standard output. Standard error is for people; do not parse it.
+- Require `schema_version == 1`, and ignore fields you do not know. Fields are added, never renamed or removed.
+- An `error` object can sit beside a full run report. Branch on `error.code`, never on the message text.
+- Exit codes are in [the table above](#exit-codes). A call that was killed counts as exit 20.
+
+**Under exit 20,** branch on `error.code`:
+
+| `error.code` | Do |
+| --- | --- |
+| `start_refused` | Wait until `settle_after`, then `blueboxctl cancel RUN` |
+| `still_active` | `blueboxctl cancel RUN` |
+| `job_not_seen` | `blueboxctl cancel RUN` again. One such answer proves nothing |
+| `submission_unknown` | Never submit again. `blueboxctl reconcile RUN` later |
+| anything else | Run the report's `next_command`. Never submit again |
+
+**State.** Use `phase` and `holds_slot` (see [JSON output](#json-output)) together with `compute_state`, `workload.status` and `cleanup.status`. `compute_state` `unknown` means unknown: never assume that the compute ended. A `null` `next_command` means that nothing is left to do.
+
+**Money.** A submitted run's estimate stays counted in its UTC day. Closing or settling a run frees its place, never its money. Only a `voided` run is released to $0. The estimate is an upper estimate, not a bill and not corrected later, and `billed_cost_usd` is always null: read the bill from billing data.
+
+**Capacity.** Runs in progress hold a place among the `max_active_runs`, and so does a run that is not finished and whose end was never seen, such as a held run whose job was reported missing, until its time limit has passed. While the count is at or above the limit, a new run is refused with `too_many_active` (exit 3). A run that comes back takes its place without a check, so the count can go above the limit that way only. See [the ledger](#the-ledger-and-strict-state).
+
+**Upgrades.** Copy the ledger with `blueboxctl backup PATH` before upgrading the tool, and run `budget --json` again afterwards.
 
 ## Writing a script
 
