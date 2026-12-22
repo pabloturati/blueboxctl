@@ -138,6 +138,9 @@ def test_list_shows_when_each_run_was_made_its_key_and_labels(terminal: Terminal
     assert set(row) == {
         "run_id",
         "state",
+        "phase",
+        "holds_slot",
+        "holds_slot_until",
         "workload",
         "reserved_usd",
         "created",
