@@ -177,7 +177,7 @@ def test_cut_logs_show_the_newest_lines_and_say_so(
     _, data = terminal.json("run", "task.py", "--timeout", "20s")
     for count, cut in ((MAX_LOG_LINES, False), (MAX_LOG_LINES + 1, True)):
         lines = [str(number) for number in range(count)]
-        monkeypatch.setattr(terminal.bench.cloud, "logs", lambda *names, lines=lines: lines)
+        monkeypatch.setattr(terminal.bench.cloud, "_log_lines", lambda *names, lines=lines: lines)
         _, shown = terminal.json("logs", data["run_id"])
         assert (shown["truncated"], len(shown["lines"])) == (cut, MAX_LOG_LINES)
         assert shown["lines"][-1] == lines[-1]

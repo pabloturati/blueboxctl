@@ -485,7 +485,8 @@ def test_errors_are_classified(raised: Exception, expected: type[ProviderError])
 def test_log_query_names_one_execution_and_asks_for_the_newest_lines() -> None:
     logs = MagicMock()
     logs.list_entries.return_value = [SimpleNamespace(payload={}), SimpleNamespace(payload="line")]
-    assert provider(log_client=logs).logs("j", "j-x1") == ["line", "{}"], "shown oldest first"
+    entries = provider(log_client=logs).log_entries("j", "j-x1")
+    assert [line.text for line in entries] == ["line", "{}"], "shown oldest first"
     options = logs.list_entries.call_args.kwargs
     assert 'execution_name"="j-x1"' in options["filter_"]
     assert (options["order_by"], options["max_results"]) == ("timestamp desc", 2001)
@@ -495,7 +496,7 @@ def test_log_query_leaves_out_the_audit_entries() -> None:
     """Those name the person who ran the command, with an email and a network address."""
     logs = MagicMock()
     logs.list_entries.return_value = []
-    provider(log_client=logs).logs("j", "j-x1")
+    provider(log_client=logs).log_entries("j", "j-x1")
     folder = f"projects/{CONFIG.project}/logs/run.googleapis.com%2F"
     only = f'AND logName=("{folder}stdout" OR "{folder}stderr")'
     assert logs.list_entries.call_args.kwargs["filter_"].endswith(only)
@@ -570,7 +571,8 @@ def test_log_entries_and_lines_agree() -> None:
     ]
     entries = provider(log_client=logs).log_entries("j", "j-x1")
     assert [(line.text, line.insert_id) for line in entries] == [("first", "1"), ('{"n": 1}', "2")]
-    assert provider(log_client=logs).logs("j", "j-x1") == ["first", '{"n": 1}']
+    again = provider(log_client=logs).log_entries("j", "j-x1")
+    assert [line.text for line in again] == ["first", '{"n": 1}']
 
 
 # --- the environment ----------------------------------------------------------------------

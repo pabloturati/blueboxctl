@@ -334,7 +334,7 @@ class FakeCloud:
         path = self.root / "objects" / item.name
         self._call("delete_object", lambda: path.unlink(missing_ok=True))
 
-    def logs(self, job: str, execution: str) -> list[str]:
+    def _log_lines(self, execution: str) -> list[str]:
         path = self.root / "executions" / f"{execution}.json.log"
         if not path.exists():
             raise ProviderError("provider_rejected", "NotFound")
@@ -342,7 +342,7 @@ class FakeCloud:
 
     def log_entries(self, job: str, execution: str) -> list[LogLine]:
         """Text only: the simulated log has no times, entry IDs or task numbers."""
-        return [LogLine(line) for line in self.logs(job, execution)]
+        return [LogLine(line) for line in self._log_lines(execution)]
 
 
 def clean_environment() -> dict[str, str]:

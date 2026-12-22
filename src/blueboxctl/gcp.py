@@ -597,9 +597,6 @@ class GoogleProvider:
             except api.NotFound:
                 return
 
-    def logs(self, job: str, execution: str) -> list[str]:
-        return [line.text for line in self.log_entries(job, execution)]
-
     def log_entries(self, job: str, execution: str) -> list[LogLine]:
         logs = f"projects/{self.config.project}/logs/run.googleapis.com%2F"
         query = (
