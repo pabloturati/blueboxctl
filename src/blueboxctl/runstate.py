@@ -119,27 +119,48 @@ def may_compute(record: Record) -> bool:
     return compute_state(record) in ("unknown", "may_be_active")
 
 
+def held_until_settled(record: Record) -> bool:
+    """Its cleanup found the execution still there: only a command that settles it frees it.
+
+    Such an execution was seen active after the run was thought finished, and one that the
+    provider never started may never end by itself, so no time limit applies.
+    """
+    reason = record.data.get("cleanup", {}).get("reason")
+    return record.state not in DONE_STATES and reason == "still_active"
+
+
 def holds_slot(record: Record, now: float) -> bool:
     """Whether the run counts against ``max_active_runs``. Admission and reports agree.
 
-    Every run in a slot state does. So does a run that is not finished but whose end was never
-    seen, such as a run held after its job was reported missing: one or a few "not found"
-    answers do not prove that nothing runs. It keeps its place until the provider's own time
-    limit must have ended any execution of it (``watch_limit``), or until a command settles it.
-    A run recorded as never started whose execution then turned out to be still there keeps
-    its place until ``cancel`` settles it: the provider may never end such an execution.
+    Every run in a slot state does. So does every other run whose end was never seen
+    (``compute_state`` ``unknown`` or ``may_be_active``), finished or not: for example a run
+    held after its job was reported missing, or closed afterwards by an explicit discard, or a
+    submission closed as never confirmed. One or a few "not found" answers do not prove that
+    nothing runs. Such a run keeps its place until the provider's own time limit must have
+    ended any script of it (``watch_limit``, by this computer's clock). A run whose cleanup
+    found its execution still there keeps its place until a command settles it.
 
-    A finished run (``closed`` or ``voided``) never does: its job was deleted and seen gone,
-    never existed, or the operator discarded the run explicitly.
+    A run seen to end, or for which no job was created, holds none.
     """
     if record.state in SLOT_STATES:
         return True
-    if record.state in DONE_STATES or not may_compute(record):
+    if not may_compute(record):
         return False
-    if outlived(record):
+    if held_until_settled(record):
         return True
     limit = watch_limit(record)
     return limit is None or now <= limit
+
+
+def holds_slot_until(record: Record, now: float) -> str | None:
+    """When a run that holds its place only for want of evidence stops holding it.
+
+    None while it is in a slot state or held until settled, and once it holds no place.
+    """
+    if record.state in SLOT_STATES or held_until_settled(record) or not holds_slot(record, now):
+        return None
+    limit = watch_limit(record)
+    return None if limit is None else datetime.fromtimestamp(limit, UTC).isoformat()
 
 
 def phase(record: Record) -> str:

@@ -82,6 +82,7 @@ from .runstate import (
     cleanup_failed,
     compute_state,
     holds_slot,
+    holds_slot_until,
     may_compute,
     nothing_sent,
     outlived,
@@ -1536,13 +1537,15 @@ def report(record: Record, options: str = "", now: float | None = None) -> dict[
     data = record.data
     empty: dict[str, Any] = {}
     simulated = is_simulated(record.run_id)
+    moment = time.time() if now is None else now
     found = {
         "schema_version": 1,
         "mode": "simulated" if simulated else "live",
         "run_id": record.run_id,
         "state": record.state,
         "phase": phase(record),
-        "holds_slot": holds_slot(record, time.time() if now is None else now),
+        "holds_slot": holds_slot(record, moment),
+        "holds_slot_until": holds_slot_until(record, moment),
         "settle_after": settle_after(record),
         "compute_state": compute_state(record),
         "workload": data.get("workload", {"status": None}),

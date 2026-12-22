@@ -83,6 +83,7 @@ from .runstate import (
     cleanup_failed,
     compute_state,
     holds_slot,
+    holds_slot_until,
     may_compute,
     nothing_sent,
     phase,
@@ -649,9 +650,14 @@ def _human(record: Record, options: str = "", now: float | None = None) -> str:
         f"Compute     {_compute_line(record)}",
     ]
     if data["holds_slot"] and record.state not in SLOT_STATES:
+        until = data["holds_slot_until"]
         lines.append(
-            "Slot        still counted among the active runs: its end was not seen, so new "
-            "runs may be refused until it is settled or its time limit has passed"
+            "Slot        still counted among the active runs, because its end was not seen; "
+            + (
+                f"new runs may be refused until {until[:19].replace('T', ' ')} UTC"
+                if until
+                else "new runs may be refused until it is settled"
+            )
         )
     if line := _access_line(data["access"]):
         lines.append(line)
@@ -1107,15 +1113,16 @@ class App:
 
     def list(self) -> int:
         records = self.lifecycle(provider=False).ledger.all()
-        if self.options.active:
-            records = [record for record in records if not record.done]
         now = self.clock.now()
+        if self.options.active:  # also a finished run that still holds a place
+            records = [r for r in records if not r.done or holds_slot(r, now)]
         rows = [
             {
                 "run_id": record.run_id,
                 "state": record.state,
                 "phase": phase(record),
                 "holds_slot": holds_slot(record, now),
+                "holds_slot_until": holds_slot_until(record, now),
                 "workload": record.data.get("workload", {}).get("status"),
                 "reserved_usd": str(record.reserved_usd),
                 "created": _utc(record.created_unix),

@@ -27,7 +27,8 @@ from typing import Any
 from .errors import BlueBoxError, InvalidInput, PolicyRefused, RunNotFound
 from .runstate import DONE_STATES, SLOT_STATES, holds_slot
 
-__all__ = ["DONE_STATES", "SLOT_STATES"]  # with the classes and functions below
+# Defined in runstate.py, and kept importable from here.
+__all__ = ["DONE_STATES", "SLOT_STATES"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -69,7 +70,7 @@ def _holding(db: sqlite3.Connection, now: float) -> int:
     """How many runs hold a place among the active runs (runstate.holds_slot)."""
     rows = db.execute(
         "SELECT run_id, spec_hash, state, created_unix, reserved_micros, data FROM runs "
-        "WHERE state NOT IN ('closed', 'voided')"  # DONE_STATES: they never hold a place
+        "WHERE state != 'voided'"  # it never reached the provider, so it never holds one
     ).fetchall()
     return sum(holds_slot(Ledger._record(row), now) for row in rows)
 
