@@ -124,7 +124,11 @@ blueboxctl reconcile --simulate                    # "nothing left", exit 0 (exi
 
 `status`, `logs`, `fetch` and `list` work the same way. **Add `--simulate` to every command about a simulated run.**
 
-**Your own script** needs one more option, because the simulator runs it as a normal program, as you, with **no isolation**:
+**Your own script** needs `--trust-script` because the simulator runs it as a normal program, as you, with **no isolation**.
+
+To try this example, run the command from the root of a clone of this repository, where
+[`examples/hello.py`](examples/hello.py) and [`examples/numbers.json`](examples/numbers.json) are available.
+If you installed only the CLI, use the built-in `example:split` instead.
 
 ```bash
 blueboxctl run examples/hello.py --input examples/numbers.json --tasks 2 --simulate --trust-script
